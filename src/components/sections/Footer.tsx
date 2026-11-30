@@ -76,6 +76,12 @@ export function Footer() {
           </p>
           <div className="mt-4 flex flex-wrap items-center justify-between gap-4 font-mono text-[11px] text-mute">
             <span>© 2026 WEFOOTBALLIN&apos; DELHI NCR. BUILT FOR GOOD FOOTBALL.</span>
+            <div className="flex flex-wrap items-center gap-4">
+              <Link href="/terms" className="hover:text-volt">Terms</Link>
+              <Link href="/privacy" className="hover:text-volt">Privacy</Link>
+              <Link href="/refund-policy" className="hover:text-volt">Refunds</Link>
+              <Link href="/contact" className="hover:text-volt">Contact</Link>
+            </div>
             <span>SEASON 04 · FLOODLIT PICKUP &amp; LEAGUES</span>
           </div>
         </div>
