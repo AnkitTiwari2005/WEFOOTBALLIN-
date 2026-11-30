@@ -1,15 +1,15 @@
 import Link from "next/link";
 import { ArrowLeft, CalendarPlus, Clock, MapPin, Navigation, ShieldCheck, Users } from "lucide-react";
-import { isSupabaseConfigured } from "@/lib/env";
+import { dbQuery, dbQueryOne } from "@/lib/db";
+import { isDatabaseConfigured } from "@/lib/env";
 import { formatIstMatchLabels } from "@/lib/server/pricing";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
 
 export const dynamic = "force-dynamic";
 
 export default async function PassDetailPage({ params }: { params: { ticketCode: string } }) {
   const code = decodeURIComponent(params.ticketCode).toUpperCase();
 
-  if (!isSupabaseConfigured()) {
+  if (!isDatabaseConfigured()) {
     return (
       <main className="mx-auto max-w-xl px-6 py-28 text-chalk">
         <Link href="/" className="mb-8 inline-flex items-center gap-2 rounded-full border border-line bg-turf px-4 py-2 text-xs text-chalk hover:border-volt">
@@ -17,25 +17,41 @@ export default async function PassDetailPage({ params }: { params: { ticketCode:
         </Link>
         <div className="rounded-3xl border border-line bg-turf p-8 text-center">
           <p className="font-mono text-xs uppercase text-volt">{code}</p>
-          <h1 className="mt-2 font-display text-3xl uppercase">Match Pass Preview</h1>
-          <p className="mt-3 text-sm text-mute">
-            Connect Supabase environment credentials to resolve live boarding passes by ticket URL.
-          </p>
+          <h1 className="mt-2 font-display text-3xl uppercase">Database Required</h1>
         </div>
       </main>
     );
   }
 
-  const db = getSupabaseAdmin();
-  const { data: booking } = await db
-    .from("bookings")
-    .select(
-      "ticket_code, contact_name, spots, primary_pos, status, total_inr, pay_method, games(title, format, starts_at, duration_mins, host_display_name, venues(name, address, lat, lng)), booking_slots(team, position, player_display_name)"
-    )
-    .eq("ticket_code", code)
-    .maybeSingle();
+  const booking = await dbQueryOne<{
+    id: string;
+    ticket_code: string;
+    contact_name: string;
+    spots: number;
+    primary_pos: string;
+    status: string;
+    total_inr: number;
+    pay_method: string;
+    title: string;
+    format: string;
+    starts_at: string;
+    duration_mins: number;
+    host_display_name: string;
+    venue_name: string;
+    lat: number;
+    lng: number;
+  }>(
+    `select b.id, b.ticket_code, b.contact_name, b.spots, b.primary_pos, b.status,
+            b.total_inr, b.pay_method, g.title, g.format, g.starts_at, g.duration_mins,
+            g.host_display_name, v.name as venue_name, v.lat, v.lng
+       from public.bookings b
+       join public.games g on g.id = b.game_id
+       join public.venues v on v.id = g.venue_id
+      where b.ticket_code = $1`,
+    [code]
+  );
 
-  if (!booking || !booking.games) {
+  if (!booking) {
     return (
       <main className="mx-auto max-w-xl px-6 py-28 text-chalk">
         <Link href="/" className="mb-8 inline-flex items-center gap-2 rounded-full border border-line bg-turf px-4 py-2 text-xs text-chalk hover:border-volt">
@@ -49,19 +65,13 @@ export default async function PassDetailPage({ params }: { params: { ticketCode:
     );
   }
 
-  const game = booking.games as unknown as {
-    title: string;
-    format: string;
-    starts_at: string;
-    duration_mins: number;
-    host_display_name: string;
-    venues?: { name: string; address: string; lat: number; lng: number };
-  };
-  const slots = (booking.booking_slots ?? []) as Array<{ team: string; position: string; player_display_name: string }>;
-  const labels = formatIstMatchLabels(game.starts_at);
-  const mapsUrl = game.venues
-    ? `https://maps.google.com/?q=${game.venues.lat},${game.venues.lng}`
-    : "https://maps.google.com/?q=Delhi+NCR";
+  const slots = await dbQuery<{ team: string; position: string; player_display_name: string }>(
+    `select team, position, player_display_name from public.booking_slots where booking_id = $1 order by slot_index asc`,
+    [booking.id]
+  );
+
+  const labels = formatIstMatchLabels(new Date(booking.starts_at).toISOString());
+  const mapsUrl = `https://maps.google.com/?q=${booking.lat},${booking.lng}`;
 
   return (
     <main className="mx-auto max-w-lg px-5 py-24 text-chalk">
@@ -78,12 +88,12 @@ export default async function PassDetailPage({ params }: { params: { ticketCode:
             </span>
           </div>
 
-          <h1 className="mt-4 font-display text-3xl uppercase leading-none text-chalk">{game.title}</h1>
+          <h1 className="mt-4 font-display text-3xl uppercase leading-none text-chalk">{booking.title}</h1>
           <p className="mt-2 flex items-center gap-1.5 text-sm text-mute">
-            <MapPin className="h-4 w-4 text-volt" /> {game.venues?.name}
+            <MapPin className="h-4 w-4 text-volt" /> {booking.venue_name}
           </p>
           <p className="mt-1 flex items-center gap-1.5 text-sm text-mute">
-            <Clock className="h-4 w-4 text-volt" /> {labels.dateLabel} · {labels.timeLabel} ({game.duration_mins}m)
+            <Clock className="h-4 w-4 text-volt" /> {labels.dateLabel} · {labels.timeLabel} ({booking.duration_mins}m)
           </p>
 
           <div className="mt-5 grid grid-cols-3 gap-3 rounded-2xl bg-pitch/80 p-3.5 font-mono text-xs">
@@ -99,14 +109,13 @@ export default async function PassDetailPage({ params }: { params: { ticketCode:
             </div>
             <div>
               <span className="block text-[10px] text-mute">SPOTS</span>
-              <strong className="text-chalk">{booking.spots} ({game.format})</strong>
+              <strong className="text-chalk">{booking.spots} ({booking.format})</strong>
             </div>
           </div>
         </div>
 
         <div className="flex flex-col items-center gap-4 bg-pitch/70 p-6 text-center">
           <div className="rounded-2xl bg-[#F2EEE3] p-3">
-            {/* Server-generated SVG QR Code */}
             <img
               src={`/api/passes/${encodeURIComponent(booking.ticket_code)}/qr`}
               alt={`QR Code for ${booking.ticket_code}`}
@@ -117,7 +126,7 @@ export default async function PassDetailPage({ params }: { params: { ticketCode:
           <div>
             <p className="font-mono text-xl font-bold tracking-wider text-volt">{booking.ticket_code}</p>
             <p className="mt-1 flex items-center justify-center gap-1.5 text-xs text-mute">
-              <ShieldCheck className="h-3.5 w-3.5 text-volt" /> Host: {game.host_display_name} ·{" "}
+              <ShieldCheck className="h-3.5 w-3.5 text-volt" /> Host: {booking.host_display_name} ·{" "}
               {booking.pay_method === "turf" ? `Pay ₹${booking.total_inr} at turf` : `Paid ₹${booking.total_inr}`}
             </p>
           </div>

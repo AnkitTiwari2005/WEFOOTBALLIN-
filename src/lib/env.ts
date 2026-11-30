@@ -4,9 +4,8 @@ const serverEnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   NEXT_PUBLIC_APP_URL: z.string().url().default("https://wefootballin.in"),
 
-  NEXT_PUBLIC_SUPABASE_URL: z.string().url().optional().or(z.literal("")),
-  NEXT_PUBLIC_SUPABASE_ANON_KEY: z.string().optional().default(""),
-  SUPABASE_SERVICE_ROLE_KEY: z.string().optional().default(""),
+  DATABASE_URL: z.string().optional().default(""),
+  DATABASE_URL_POOLED: z.string().optional().default(""),
 
   NEXT_PUBLIC_RAZORPAY_KEY_ID: z.string().optional().default(""),
   RAZORPAY_KEY_SECRET: z.string().optional().default(""),
@@ -14,6 +13,7 @@ const serverEnvSchema = z.object({
 
   QR_SIGNING_SECRET: z.string().optional().default(""),
   PENALTY_SIGNING_SECRET: z.string().optional().default(""),
+  AUTH_OTP_SECRET: z.string().optional().default(""),
 
   UPSTASH_REDIS_REST_URL: z.string().optional().default(""),
   UPSTASH_REDIS_REST_TOKEN: z.string().optional().default(""),
@@ -45,9 +45,14 @@ export function getEnv(): ServerEnv {
   return cachedEnv;
 }
 
-export function isSupabaseConfigured(): boolean {
+export function isDatabaseConfigured(): boolean {
   const e = getEnv();
-  return Boolean(e.NEXT_PUBLIC_SUPABASE_URL && e.NEXT_PUBLIC_SUPABASE_ANON_KEY && e.SUPABASE_SERVICE_ROLE_KEY);
+  return Boolean(e.DATABASE_URL_POOLED || e.DATABASE_URL);
+}
+
+export function getDatabaseUrl(): string {
+  const e = getEnv();
+  return e.DATABASE_URL_POOLED || e.DATABASE_URL;
 }
 
 export function isRazorpayConfigured(): boolean {
@@ -76,4 +81,14 @@ export function getPenaltySecret(): string {
     throw new Error("PENALTY_SIGNING_SECRET must be set in production");
   }
   return "dev-only-penalty-signing-secret-change-in-prod";
+}
+
+export function getAuthOtpSecret(): string {
+  const e = getEnv();
+  if (e.AUTH_OTP_SECRET) return e.AUTH_OTP_SECRET;
+  if (e.QR_SIGNING_SECRET) return e.QR_SIGNING_SECRET;
+  if (e.NODE_ENV === "production") {
+    throw new Error("AUTH_OTP_SECRET must be set in production");
+  }
+  return "dev-only-auth-otp-secret-change-in-prod";
 }

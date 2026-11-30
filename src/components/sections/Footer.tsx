@@ -5,7 +5,7 @@ import { ArrowUpRight, MapPin } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 
 export function Footer() {
-  const { openPasses, setCmdOpen } = useApp();
+  const { openPasses, setCmdOpen, platformSettings } = useApp();
 
   return (
     <footer className="relative overflow-hidden border-t border-line bg-pitch px-[clamp(1.25rem,4vw,4rem)] pt-16 pb-8">
@@ -61,7 +61,20 @@ export function Footer() {
               <li><Link href="/design" className="hover:text-chalk">Design System</Link></li>
               <li><button type="button" onClick={() => setCmdOpen(true)} className="hover:text-chalk">Search (⌘K)</button></li>
               <li><a href="#community" className="hover:text-chalk">Player Leaderboard</a></li>
-              <li><span className="inline-flex items-center gap-1.5 text-volt"><span className="h-1.5 w-1.5 rounded-full bg-volt" /> All Pitches Dry</span></li>
+              <li>
+                <span
+                  className={`inline-flex items-center gap-1.5 ${
+                    platformSettings.pitchWeather.state === "dry" ? "text-volt" : "text-flare"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      platformSettings.pitchWeather.state === "dry" ? "bg-volt" : "bg-flare"
+                    }`}
+                  />
+                  {platformSettings.pitchWeather.label}
+                </span>
+              </li>
             </ul>
           </div>
         </div>

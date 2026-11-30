@@ -1,16 +1,15 @@
 import { NextResponse } from "next/server";
+import { dbQueryOne, getDbPool } from "@/lib/db";
 import { getEnv, isRazorpayConfigured } from "@/lib/env";
 import { verifyRazorpayPaymentSignature } from "@/lib/server/crypto";
 import { AppError, mapPostgresError, withApiHandler } from "@/lib/server/errors";
 import { enforceRateLimit, getClientIp } from "@/lib/server/ratelimit";
 import { issueRazorpayRefund } from "@/lib/server/razorpay";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { BookingVerifyInputSchema } from "@/lib/validators/common";
 import { enqueueWhatsAppNotification } from "@/lib/whatsapp/outbox";
 
 export const POST = withApiHandler("bookings.verify", async (req, { requestId }) => {
   await enforceRateLimit("booking_hold", getClientIp(req));
-
   if (!isRazorpayConfigured()) {
     throw new AppError("ERR_SERVICE_UNCONFIGURED", "Razorpay is not configured.", 503);
   }
@@ -25,37 +24,19 @@ export const POST = withApiHandler("bookings.verify", async (req, { requestId })
     signature: input.razorpaySignature,
     secret: env.RAZORPAY_KEY_SECRET,
   });
-
   if (!valid) {
     throw new AppError("ERR_PAYMENT_SIGNATURE", "Invalid payment verification signature.", 400);
   }
 
-  const db = getSupabaseAdmin();
+  const pool = getDbPool();
+  await pool.query(
+    `insert into public.payment_events (id, event_type, razorpay_order_id, razorpay_payment_id, payload)
+     values ($1, 'client.verify', $2, $3, $4::jsonb)
+     on conflict (id) do nothing`,
+    [`verify:${input.razorpayPaymentId}`, input.razorpayOrderId, input.razorpayPaymentId, JSON.stringify(input)]
+  );
 
-  await db
-    .from("payment_events")
-    .upsert(
-      {
-        id: `verify:${input.razorpayPaymentId}`,
-        event_type: "client.verify",
-        razorpay_order_id: input.razorpayOrderId,
-        razorpay_payment_id: input.razorpayPaymentId,
-        payload: input,
-      },
-      { onConflict: "id", ignoreDuplicates: true }
-    );
-
-  const { data, error } = await db.rpc("rpc_confirm_paid_booking", {
-    p_razorpay_order_id: input.razorpayOrderId,
-    p_razorpay_payment_id: input.razorpayPaymentId,
-    p_slots_json: [],
-  });
-
-  if (error) {
-    throw mapPostgresError(error);
-  }
-
-  const result = data as {
+  let result: {
     outcome: "CONFIRMED" | "ALREADY_CONFIRMED" | "OVERBOOKED_REFUNDED" | "ALREADY_HANDLED";
     bookingId: string;
     ticketCode?: string;
@@ -65,12 +46,23 @@ export const POST = withApiHandler("bookings.verify", async (req, { requestId })
     razorpayPaymentId?: string;
   };
 
+  try {
+    const row = await dbQueryOne<{ data: typeof result }>(
+      `select public.rpc_confirm_paid_booking($1, $2, '[]'::jsonb) as data`,
+      [input.razorpayOrderId, input.razorpayPaymentId]
+    );
+    if (!row) throw new Error("Empty verify RPC result");
+    result = row.data;
+  } catch (err) {
+    throw mapPostgresError(err as { message?: string; code?: string });
+  }
+
   if (result.outcome === "CONFIRMED" && result.phone && result.ticketCode) {
     await enqueueWhatsAppNotification({
       toE164: result.phone,
       eventType: "BOOKING_CONFIRMED",
       dedupeKey: `confirmed:${result.bookingId}`,
-      text: `You're on the teamsheet! WEFOOTBALLIN' Pass: ${result.ticketCode}. Arrive 10 mins pre-kickoff for bibs. Ticket: ${env.NEXT_PUBLIC_APP_URL}/passes/${result.ticketCode}`,
+      text: `You're on the teamsheet! WEFOOTBALLIN' Pass: ${result.ticketCode}. Ticket: ${env.NEXT_PUBLIC_APP_URL}/passes/${result.ticketCode}`,
     });
   }
 
@@ -82,15 +74,15 @@ export const POST = withApiHandler("bookings.verify", async (req, { requestId })
         reason: "OVERBOOK_COMPENSATION",
         bookingId: result.bookingId,
       });
-      await db
-        .from("refunds")
-        .update({ status: "PROCESSED", razorpay_refund_id: rzpRefund.id, processed_at: new Date().toISOString() })
-        .eq("id", result.refundId);
+      await pool.query(
+        `update public.refunds set status = 'PROCESSED', razorpay_refund_id = $2, processed_at = now() where id = $1`,
+        [result.refundId, rzpRefund.id]
+      );
     } catch (refundErr) {
-      await db
-        .from("refunds")
-        .update({ status: "FAILED", attempts: 1, last_error: refundErr instanceof Error ? refundErr.message : "Refund error" })
-        .eq("id", result.refundId);
+      await pool.query(
+        `update public.refunds set status = 'FAILED', attempts = 1, last_error = $2 where id = $1`,
+        [result.refundId, refundErr instanceof Error ? refundErr.message : "Refund error"]
+      );
     }
 
     if (result.phone) {

@@ -16,7 +16,7 @@ const FORMAT_META: Record<MatchFormat, { players: number; basePerHr: number }> =
 const ZONES: CityZone[] = ["South Delhi", "Gurgaon", "Noida", "West Delhi"];
 
 export function HostGameSection() {
-  const { notify } = useApp();
+  const { backendMode, notify } = useApp();
   const [format, setFormat] = useState<MatchFormat>("7v7");
   const [duration, setDuration] = useState<60 | 90 | 120>(90);
   const [zone, setZone] = useState<CityZone>("South Delhi");
@@ -25,7 +25,10 @@ export function HostGameSection() {
     ref: false,
     drinks: true,
   });
+  const [preferredDate, setPreferredDate] = useState("");
+  const [needCommunityFill, setNeedCommunityFill] = useState(true);
   const [captainContact, setCaptainContact] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
   const { totalCost, perPlayer, players } = useMemo(() => {
     const meta = FORMAT_META[format];
@@ -39,14 +42,54 @@ export function HostGameSection() {
     };
   }, [format, duration, addons]);
 
-  const handleRequest = (e: React.FormEvent) => {
+  const handleRequest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!captainContact.trim()) return;
-    notify(
-      "Turf Proposal Locked!",
-      `Our ops lead will message ${captainContact} with 3 open ${format} floodlit slots in ${zone}.`
-    );
-    setCaptainContact("");
+    if (!captainContact.trim() || submitting) return;
+
+    if (backendMode !== "postgres") {
+      notify(
+        "Turf Proposal Locked!",
+        `Our ops lead will message ${captainContact} with 3 open ${format} floodlit slots in ${zone}.`
+      );
+      setCaptainContact("");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/host-inquiries", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          captainPhone: captainContact,
+          zone,
+          format,
+          durationMins: duration,
+          addons,
+          preferredDate: preferredDate || undefined,
+          needCommunityFill,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        quote?: { perPlayerInr: number };
+        error?: { message?: string };
+      };
+      if (!res.ok || !data.ok) {
+        notify("Check Inquiry Details", data.error?.message ?? "Please verify WhatsApp number.", "flare");
+        return;
+      }
+      notify(
+        "Turf Request Confirmed!",
+        `Logged (~₹${data.quote?.perPlayerInr ?? perPlayer}/player). WhatsApp confirmation sent to ${captainContact}.`
+      );
+      setCaptainContact("");
+      setPreferredDate("");
+    } catch {
+      notify("Network Error", "Could not reach server. Please retry.", "flare");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -217,6 +260,34 @@ export function HostGameSection() {
                     <span className="font-mono text-[10px] text-volt">+₹350</span>
                   </button>
                 </div>
+              </div>
+
+                {/* Optional Date & Community Fill */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="flex flex-col gap-1.5 font-mono text-[11px] uppercase tracking-wider text-mute">
+                  Preferred Date (Optional)
+                  <input
+                    type="date"
+                    value={preferredDate}
+                    onChange={(e) => setPreferredDate(e.target.value)}
+                    className="h-10 rounded-xl border border-line bg-pitch px-3 text-xs text-chalk focus:border-volt focus:outline-none"
+                  />
+                </label>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={needCommunityFill}
+                  onClick={() => setNeedCommunityFill((v) => !v)}
+                  className={`mt-auto flex h-10 items-center justify-between rounded-xl border px-3.5 text-xs transition-colors ${
+                    needCommunityFill ? "border-volt bg-volt/10 text-chalk" : "border-line bg-pitch text-mute"
+                  }`}
+                >
+                  <span>Auto-fill short crew from pool</span>
+                  <span className={`font-mono font-bold ${needCommunityFill ? "text-volt" : "text-mute"}`}>
+                    {needCommunityFill ? "ON" : "OFF"}
+                  </span>
+                </button>
               </div>
 
               {/* Live Cost Estimate & Submit */}

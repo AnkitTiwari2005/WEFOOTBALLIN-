@@ -5,9 +5,9 @@ import Lenis from "lenis";
 import { useApp } from "@/components/AppProvider";
 
 export function SmoothScroll({ children }: { children: React.ReactNode }) {
-  const { isBookingOpen, isPassesOpen, isCmdOpen } = useApp();
+  const { isBookingOpen, isPassesOpen, isCmdOpen, isAuthOpen } = useApp();
   const lenisRef = useRef<Lenis | null>(null);
-  const overlayOpen = isBookingOpen || isPassesOpen || isCmdOpen;
+  const overlayOpen = isBookingOpen || isPassesOpen || isCmdOpen || isAuthOpen;
 
   useEffect(() => {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;

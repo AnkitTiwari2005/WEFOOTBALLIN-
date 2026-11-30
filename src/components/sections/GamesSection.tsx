@@ -213,7 +213,9 @@ export function GamesSection() {
         {filtered.length === 0 ? (
           <div className="mt-10 rounded-3xl border border-dashed border-line bg-turf/40 p-12 text-center">
             <p className="font-display text-3xl uppercase text-chalk">No kickoffs match those filters</p>
-            <p className="mt-2 text-sm text-mute">Try clearing a zone or format filter to see all 8 upcoming matches.</p>
+            <p className="mt-2 text-sm text-mute">
+              Try clearing a zone or format filter to see all {games.length} upcoming matches.
+            </p>
             <button
               type="button"
               onClick={resetFilters}

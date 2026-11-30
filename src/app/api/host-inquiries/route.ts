@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
-import { getEnv, isSupabaseConfigured } from "@/lib/env";
+import { dbQueryOne } from "@/lib/db";
+import { getEnv, isDatabaseConfigured } from "@/lib/env";
+import { getSessionUser } from "@/lib/server/auth";
 import { AppError, withApiHandler } from "@/lib/server/errors";
 import { calculateHostInquiryQuote } from "@/lib/server/pricing";
 import { enforceRateLimit, getClientIp } from "@/lib/server/ratelimit";
 import { verifyTurnstileToken } from "@/lib/server/turnstile";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { getSupabaseServer } from "@/lib/supabase/server";
 import { HostInquiryInputSchema } from "@/lib/validators/common";
 import { enqueueWhatsAppNotification } from "@/lib/whatsapp/outbox";
 
@@ -17,43 +17,41 @@ export const POST = withApiHandler("hostInquiries.create", async (req, { request
   const input = HostInquiryInputSchema.parse(raw);
   await verifyTurnstileToken(input.turnstileToken, ip);
 
-  // Authoritative server-side pricing calculation (never trust client price)
   const quote = calculateHostInquiryQuote({
     format: input.format,
     durationMins: input.durationMins,
     addons: input.addons,
   });
 
-  if (!isSupabaseConfigured()) {
-    throw new AppError("ERR_SERVICE_UNCONFIGURED", "Database is not connected yet.", 503);
+  if (!isDatabaseConfigured()) {
+    throw new AppError("ERR_SERVICE_UNCONFIGURED", "Database is not connected.", 503);
   }
 
-  const db = getSupabaseAdmin();
-  const ssr = getSupabaseServer();
-  const authRes = ssr ? await ssr.auth.getUser() : { data: { user: null } };
+  const user = await getSessionUser();
+  const created = await dbQueryOne<{ id: string }>(
+    `insert into public.host_inquiries (
+       user_id, captain_name, captain_phone_e164, zone, format, duration_mins,
+       addons, preferred_date, preferred_time_window, need_community_fill,
+       estimated_total_inr, estimated_per_player_inr
+     ) values ($1, $2, $3, $4, $5::match_format, $6, $7::jsonb, $8::date, $9, $10, $11, $12)
+     returning id`,
+    [
+      user?.id ?? null,
+      input.captainName ?? null,
+      input.captainPhone,
+      input.zone,
+      input.format,
+      input.durationMins,
+      JSON.stringify(input.addons),
+      input.preferredDate ?? null,
+      input.preferredTimeWindow ?? null,
+      input.needCommunityFill,
+      quote.totalInr,
+      quote.perPlayerInr,
+    ]
+  );
 
-  const { data: created, error } = await db
-    .from("host_inquiries")
-    .insert({
-      user_id: authRes.data.user?.id ?? null,
-      captain_name: input.captainName ?? null,
-      captain_phone_e164: input.captainPhone,
-      zone: input.zone,
-      format: input.format,
-      duration_mins: input.durationMins,
-      addons: input.addons,
-      preferred_date: input.preferredDate ?? null,
-      preferred_time_window: input.preferredTimeWindow ?? null,
-      need_community_fill: input.needCommunityFill,
-      estimated_total_inr: quote.totalInr,
-      estimated_per_player_inr: quote.perPlayerInr,
-    })
-    .select("id")
-    .single();
-
-  if (error || !created) {
-    throw new AppError("ERR_INTERNAL", "Could not save turf inquiry. Please retry.", 500, { retryable: true });
-  }
+  if (!created) throw new AppError("ERR_INTERNAL", "Could not save turf inquiry.", 500, { retryable: true });
 
   await enqueueWhatsAppNotification({
     toE164: input.captainPhone,
@@ -72,13 +70,5 @@ export const POST = withApiHandler("hostInquiries.create", async (req, { request
     });
   }
 
-  return NextResponse.json(
-    {
-      ok: true,
-      requestId,
-      inquiryId: created.id,
-      quote,
-    },
-    { status: 201 }
-  );
+  return NextResponse.json({ ok: true, requestId, inquiryId: created.id, quote }, { status: 201 });
 });

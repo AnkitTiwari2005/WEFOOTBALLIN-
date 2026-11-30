@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { dbQueryOne, getDbPool } from "@/lib/db";
 import { getEnv, isRazorpayConfigured } from "@/lib/env";
 import { generateTicketCode, signQrPayload } from "@/lib/server/crypto";
 import { AppError, mapPostgresError, withApiHandler } from "@/lib/server/errors";
 import { enforceRateLimit, getClientIp } from "@/lib/server/ratelimit";
 import { createRazorpayMatchOrder } from "@/lib/server/razorpay";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
 
 const ClaimSchema = z.object({
   offerToken: z.string().min(10),
@@ -17,38 +17,26 @@ export const POST = withApiHandler("waitlist.claim", async (req, { requestId }) 
   const raw = await req.json().catch(() => null);
   const input = ClaimSchema.parse(raw);
 
-  const db = getSupabaseAdmin();
-  const { data: waiter } = await db
-    .from("waitlist_entries")
-    .select("game_id")
-    .eq("offer_token", input.offerToken)
-    .maybeSingle();
-
-  if (!waiter) {
-    throw new AppError("ERR_NOT_FOUND", "Waitlist claim link is invalid or expired.", 404);
-  }
+  const waiter = await dbQueryOne<{ game_id: string }>(
+    `select game_id from public.waitlist_entries where offer_token = $1`,
+    [input.offerToken]
+  );
+  if (!waiter) throw new AppError("ERR_NOT_FOUND", "Waitlist claim link is invalid or expired.", 404);
 
   const ticketCode = generateTicketCode();
   const qrHmac = signQrPayload(ticketCode, waiter.game_id);
 
-  const { data: holdData, error } = await db.rpc("rpc_claim_waitlist_offer", {
-    p_offer_token: input.offerToken,
-    p_idempotency_key: input.idempotencyKey,
-    p_ticket_code: ticketCode,
-    p_qr_hmac: qrHmac,
-    p_hold_ttl_mins: 10,
-  });
-
-  if (error) {
-    throw mapPostgresError(error);
+  let hold: { bookingId: string; ticketCode: string; totalInr: number; razorpayOrderId?: string | null };
+  try {
+    const row = await dbQueryOne<{ data: typeof hold }>(
+      `select public.rpc_claim_waitlist_offer($1, $2::uuid, $3, $4, 10) as data`,
+      [input.offerToken, input.idempotencyKey, ticketCode, qrHmac]
+    );
+    if (!row) throw new Error("Empty waitlist claim RPC");
+    hold = row.data;
+  } catch (err) {
+    throw mapPostgresError(err as { message?: string; code?: string });
   }
-
-  const hold = holdData as {
-    bookingId: string;
-    ticketCode: string;
-    totalInr: number;
-    razorpayOrderId?: string | null;
-  };
 
   let razorpayOrderId = hold.razorpayOrderId ?? null;
   if (hold.totalInr > 0 && !razorpayOrderId) {
@@ -62,7 +50,10 @@ export const POST = withApiHandler("waitlist.claim", async (req, { requestId }) 
       gameId: waiter.game_id,
     });
     razorpayOrderId = order.id;
-    await db.from("bookings").update({ razorpay_order_id: order.id }).eq("id", hold.bookingId);
+    await getDbPool().query(`update public.bookings set razorpay_order_id = $1 where id = $2`, [
+      order.id,
+      hold.bookingId,
+    ]);
   }
 
   return NextResponse.json({

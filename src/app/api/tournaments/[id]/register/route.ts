@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
-import { getEnv, isSupabaseConfigured } from "@/lib/env";
+import { dbQueryOne } from "@/lib/db";
+import { getEnv, isDatabaseConfigured } from "@/lib/env";
 import { AppError, withApiHandler } from "@/lib/server/errors";
 import { enforceRateLimit, getClientIp } from "@/lib/server/ratelimit";
 import { verifyTurnstileToken } from "@/lib/server/turnstile";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { TournamentRegisterInputSchema } from "@/lib/validators/common";
 import { enqueueWhatsAppNotification } from "@/lib/whatsapp/outbox";
 
@@ -12,51 +12,51 @@ export const POST = withApiHandler("tournaments.register", async (req, { request
   await enforceRateLimit("inquiry", ip);
 
   const tournamentKey = params?.id?.trim();
-  if (!tournamentKey) {
-    throw new AppError("ERR_VALIDATION", "Tournament identifier required.", 400);
-  }
+  if (!tournamentKey) throw new AppError("ERR_VALIDATION", "Tournament identifier required.", 400);
 
   const raw = await req.json().catch(() => null);
   const input = TournamentRegisterInputSchema.parse(raw);
   await verifyTurnstileToken(input.turnstileToken, ip);
 
-  if (!isSupabaseConfigured()) {
-    throw new AppError("ERR_SERVICE_UNCONFIGURED", "Database is not connected yet.", 503);
-  }
+  if (!isDatabaseConfigured()) throw new AppError("ERR_SERVICE_UNCONFIGURED", "Database is not connected.", 503);
 
-  const db = getSupabaseAdmin();
   const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tournamentKey);
-  const { data: tourney } = await db
-    .from("tournaments")
-    .select("id, name, allow_solo_draft, gst_invoice_available")
-    .eq(isUuid ? "id" : "slug", tournamentKey)
-    .maybeSingle();
+  const tourney = await dbQueryOne<{
+    id: string;
+    name: string;
+    allow_solo_draft: boolean;
+    gst_invoice_available: boolean;
+  }>(
+    `select id, name, allow_solo_draft, gst_invoice_available
+       from public.tournaments
+      where ${isUuid ? "id = $1::uuid" : "slug = $1"}`,
+    [tournamentKey]
+  );
 
-  if (!tourney) {
-    throw new AppError("ERR_NOT_FOUND", "Tournament not found.", 404);
-  }
+  if (!tourney) throw new AppError("ERR_NOT_FOUND", "Tournament not found.", 404);
   if (input.entryType === "FREE_AGENT" && !tourney.allow_solo_draft) {
     throw new AppError("ERR_CONFLICT", `${tourney.name} accepts full squad entries only.`, 409);
   }
 
-  const { data: created, error } = await db
-    .from("tournament_entries")
-    .insert({
-      tournament_id: tourney.id,
-      entry_type: input.entryType,
-      team_name: input.teamName,
-      captain_phone_e164: input.captainPhone,
-      captain_email: input.captainEmail ?? null,
-      company_name: input.companyName ?? null,
-      gstin: tourney.gst_invoice_available ? input.gstin ?? null : null,
-      preferred_pos: input.preferredPos ?? null,
-    })
-    .select("id")
-    .single();
+  const created = await dbQueryOne<{ id: string }>(
+    `insert into public.tournament_entries (
+       tournament_id, entry_type, team_name, captain_phone_e164,
+       captain_email, company_name, gstin, preferred_pos
+     ) values ($1, $2, $3, $4, $5, $6, $7, $8::pitch_pos)
+     returning id`,
+    [
+      tourney.id,
+      input.entryType,
+      input.teamName,
+      input.captainPhone,
+      input.captainEmail ?? null,
+      input.companyName ?? null,
+      tourney.gst_invoice_available ? input.gstin ?? null : null,
+      input.preferredPos ?? null,
+    ]
+  );
 
-  if (error || !created) {
-    throw new AppError("ERR_INTERNAL", "Could not register entry. Please retry.", 500, { retryable: true });
-  }
+  if (!created) throw new AppError("ERR_INTERNAL", "Could not register entry.", 500, { retryable: true });
 
   await enqueueWhatsAppNotification({
     toE164: input.captainPhone,

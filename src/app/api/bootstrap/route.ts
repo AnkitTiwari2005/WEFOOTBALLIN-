@@ -1,15 +1,15 @@
 import { NextResponse } from "next/server";
-import { COMMUNITY_VOICES, GAMES, LEADERBOARD, TOURNAMENTS } from "@/lib/data";
-import { isSupabaseConfigured } from "@/lib/env";
+import { dbQuery, dbQueryOne } from "@/lib/db";
+import { isDatabaseConfigured } from "@/lib/env";
+import { getSessionUser } from "@/lib/server/auth";
 import { withApiHandler } from "@/lib/server/errors";
 import { formatIstMatchLabels } from "@/lib/server/pricing";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { getSupabaseServer } from "@/lib/supabase/server";
+import { COMMUNITY_VOICES, GAMES, LEADERBOARD, TOURNAMENTS } from "@/lib/data";
 
 export const dynamic = "force-dynamic";
 
 export const GET = withApiHandler("bootstrap", async (_req, { requestId }) => {
-  if (!isSupabaseConfigured()) {
+  if (!isDatabaseConfigured()) {
     return NextResponse.json({
       ok: true,
       requestId,
@@ -30,51 +30,110 @@ export const GET = withApiHandler("bootstrap", async (_req, { requestId }) => {
     });
   }
 
-  const db = getSupabaseAdmin();
-  const ssr = getSupabaseServer();
-  const authRes = ssr ? await ssr.auth.getUser() : { data: { user: null } };
-  const user = authRes.data.user;
+  const user = await getSessionUser();
 
-  const [gamesRes, rosterRes, tourneysRes, teamsRes, lbRes, voicesRes, settingsRes] = await Promise.all([
-    db
-      .from("games")
-      .select("*, venues(*)")
-      .eq("is_private", false)
-      .gte("starts_at", new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString())
-      .order("starts_at", { ascending: true }),
-    db.from("v_public_game_roster").select("*"),
-    db.from("tournaments").select("*").order("sort_order", { ascending: true }),
-    db.from("tournament_teams").select("*").order("pts", { ascending: false }).order("sort_pos", { ascending: true }),
-    db.from("v_season_leaderboard").select("*").limit(12),
-    db.from("testimonials").select("*").eq("is_featured", true).order("sort_order", { ascending: true }),
-    db.from("platform_settings").select("*"),
-  ]);
-
-  const rosterByGame = new Map<string, Array<{ name: string; initials: string; pos: string; team: string; matches: number }>>();
-  (rosterRes.data ?? []).forEach((r) => {
-    const list = rosterByGame.get(r.game_id) ?? [];
-    list.push({ name: r.name, initials: r.initials, pos: r.pos, team: r.team, matches: r.matches });
-    rosterByGame.set(r.game_id, list);
-  });
-
-  const games = (gamesRes.data ?? []).map((g) => {
-    const labels = formatIstMatchLabels(g.starts_at);
-    const venue = g.venues as {
-      name: string;
+  const [gameRows, rosterRows, tourneyRows, teamRows, lbRows, voiceRows, settingRows] = await Promise.all([
+    dbQuery<{
+      id: string;
+      slug: string;
+      title: string;
+      venue_name: string;
       neighborhood: string;
       zone: string;
       surface: string;
       lat: number;
       lng: number;
-    };
+      starts_at: string;
+      duration_mins: number;
+      format: string;
+      skill: string;
+      price_inr: number;
+      capacity: number;
+      reserved_count: number;
+      status: string;
+      allow_pay_at_turf: boolean;
+      host_display_name: string;
+      host_tag: string;
+      amenities: string[];
+      is_featured: boolean;
+      vibe_note: string;
+    }>(
+      `select g.*, v.name as venue_name, v.neighborhood, v.zone, v.surface, v.lat, v.lng
+         from public.games g
+         join public.venues v on v.id = g.venue_id
+        where g.is_private = false
+          and g.starts_at >= now() - interval '2 hours'
+        order by g.starts_at asc`
+    ),
+    dbQuery<{ game_id: string; name: string; initials: string; pos: string; team: string; matches: number }>(
+      `select game_id, name, initials, pos, team, matches from public.v_public_game_roster`
+    ),
+    dbQuery<{
+      id: string;
+      slug: string;
+      name: string;
+      season: string;
+      tagline: string;
+      zone: string;
+      venue_name: string;
+      format_label: string;
+      teams_count: number;
+      entry_fee_inr: number;
+      prize_pool_label: string;
+      status: string;
+      date_range_label: string;
+      allow_solo_draft: boolean;
+      gst_invoice_available: boolean;
+      perks: string[];
+      highlight_label: string;
+      highlight_value: string;
+      top_scorer_name: string;
+      top_scorer_team: string;
+      top_scorer_goals: number;
+    }>(`select * from public.tournaments order by sort_order asc`),
+    dbQuery<{ tournament_id: string; name: string; played: number; gf: number; ga: number; pts: number; sort_pos: number }>(
+      `select tournament_id, name, played, gf, ga, pts, sort_pos
+         from public.tournament_teams
+        order by pts desc, (gf - ga) desc, sort_pos asc`
+    ),
+    dbQuery<{
+      name: string;
+      handle: string;
+      zone: string;
+      pos: string;
+      goals: number;
+      clean_sheets: number;
+      appearances: number;
+      rating: string;
+    }>(
+      `select name, handle, zone, pos, goals, clean_sheets, appearances, rating::text
+         from public.v_season_leaderboard
+        order by goals desc, clean_sheets desc
+        limit 12`
+    ),
+    dbQuery<{ quote: string; author: string; role_label: string; zone: string }>(
+      `select quote, author, role_label, zone from public.testimonials where is_featured = true order by sort_order asc`
+    ),
+    dbQuery<{ key: string; value: unknown }>(`select key, value from public.platform_settings`),
+  ]);
+
+  const rosterByGame = new Map<string, Array<{ name: string; initials: string; pos: string; team: string; matches: number }>>();
+  rosterRows.forEach((r) => {
+    const arr = rosterByGame.get(r.game_id) ?? [];
+    arr.push({ name: r.name, initials: r.initials, pos: r.pos, team: r.team, matches: r.matches });
+    rosterByGame.set(r.game_id, arr);
+  });
+
+  const games = gameRows.map((g) => {
+    const labels = formatIstMatchLabels(new Date(g.starts_at).toISOString());
     return {
       id: g.id,
       slug: g.slug,
       title: g.title,
-      venue: venue?.name ?? "Delhi NCR Turf",
-      neighborhood: venue?.neighborhood ?? "",
-      zone: venue?.zone ?? "South Delhi",
-      startsAtIso: g.starts_at,
+      venue: g.venue_name,
+      neighborhood: g.neighborhood,
+      zone: g.zone,
+      startsAtIso: new Date(g.starts_at).toISOString(),
       dayGroup: labels.dayGroup,
       dateLabel: labels.dateLabel,
       timeLabel: labels.timeLabel,
@@ -88,23 +147,23 @@ export const GET = withApiHandler("bootstrap", async (_req, { requestId }) => {
       allowPayAtTurf: g.allow_pay_at_turf,
       hostName: g.host_display_name,
       hostTag: g.host_tag,
-      surface: venue?.surface ?? "FIFA Pro Turf",
+      surface: g.surface,
       amenities: g.amenities ?? [],
       featured: g.is_featured,
-      lat: venue?.lat,
-      lng: venue?.lng,
-      coordinates: venue ? `${venue.lat.toFixed(4)}° N, ${venue.lng.toFixed(4)}° E` : "",
+      lat: g.lat,
+      lng: g.lng,
+      coordinates: `${g.lat.toFixed(4)}° N, ${g.lng.toFixed(4)}° E`,
       vibeNote: g.vibe_note,
       roster: rosterByGame.get(g.id) ?? [],
     };
   });
 
   const teamsByTourney = new Map<string, Array<{ pos: number; team: string; p: number; gd: string; pts: number }>>();
-  (teamsRes.data ?? []).forEach((t, idx) => {
+  teamRows.forEach((t) => {
     const arr = teamsByTourney.get(t.tournament_id) ?? [];
     const gdNum = (t.gf ?? 0) - (t.ga ?? 0);
     arr.push({
-      pos: arr.length + 1 || idx + 1,
+      pos: arr.length + 1,
       team: t.name,
       p: t.played,
       gd: gdNum > 0 ? `+${gdNum}` : `${gdNum}`,
@@ -113,7 +172,7 @@ export const GET = withApiHandler("bootstrap", async (_req, { requestId }) => {
     teamsByTourney.set(t.tournament_id, arr);
   });
 
-  const tournaments = (tourneysRes.data ?? []).map((t) => ({
+  const tournaments = tourneyRows.map((t) => ({
     id: t.id,
     slug: t.slug,
     name: t.name,
@@ -135,45 +194,102 @@ export const GET = withApiHandler("bootstrap", async (_req, { requestId }) => {
     perks: t.perks ?? [],
   }));
 
-  const settingsMap = Object.fromEntries((settingsRes.data ?? []).map((s) => [s.key, s.value]));
+  const settingsMap = Object.fromEntries(settingRows.map((s) => [s.key, s.value]));
 
-  let userPasses: unknown[] = [];
+  let passes: unknown[] = [];
   let walletBalanceInr = 0;
-  let userProfile: unknown = null;
 
   if (user) {
-    const [profileRes, passesRes, walletRes] = await Promise.all([
-      db.from("profiles").select("id, full_name, role, phone_verified, best_penalty_streak").eq("id", user.id).maybeSingle(),
-      db
-        .from("bookings")
-        .select("*, games(title, format, starts_at, duration_mins, venues(name, lat, lng)), booking_slots(team, position)")
-        .eq("user_id", user.id)
-        .in("status", ["CONFIRMED", "RESERVED_TURF", "CHECKED_IN", "REFUND_PENDING"])
-        .order("created_at", { ascending: false }),
-      db.from("v_user_wallet_balance").select("balance_inr").eq("user_id", user.id).maybeSingle(),
+    const [passRows, walletRow] = await Promise.all([
+      dbQuery<{
+        id: string;
+        game_id: string;
+        ticket_code: string;
+        contact_name: string;
+        contact_phone_e164: string;
+        primary_pos: string;
+        spots: number;
+        total_inr: number;
+        status: string;
+        pay_method: string;
+        created_at: string;
+        game_title: string;
+        venue_name: string;
+        format: string;
+        starts_at: string;
+      }>(
+        `select b.id, b.game_id, b.ticket_code, b.contact_name, b.contact_phone_e164,
+                b.primary_pos, b.spots, b.total_inr, b.status, b.pay_method, b.created_at,
+                g.title as game_title, g.format, g.starts_at, v.name as venue_name
+           from public.bookings b
+           join public.games g on g.id = b.game_id
+           join public.venues v on v.id = g.venue_id
+          where b.user_id = $1
+            and b.status in ('CONFIRMED', 'RESERVED_TURF', 'CHECKED_IN', 'REFUND_PENDING')
+          order by b.created_at desc`,
+        [user.id]
+      ),
+      dbQueryOne<{ balance_inr: number }>(
+        `select balance_inr from public.v_user_wallet_balance where user_id = $1`,
+        [user.id]
+      ),
     ]);
 
-    userProfile = profileRes.data;
-    walletBalanceInr = walletRes.data?.balance_inr ?? 0;
-    userPasses = passesRes.data ?? [];
+    walletBalanceInr = walletRow?.balance_inr ?? 0;
+    passes = passRows.map((p) => {
+      const l = formatIstMatchLabels(new Date(p.starts_at).toISOString());
+      return {
+        id: p.id,
+        gameId: p.game_id,
+        gameTitle: p.game_title,
+        venue: p.venue_name,
+        dateLabel: l.dateLabel,
+        timeLabel: l.timeLabel,
+        format: p.format,
+        playerName: p.contact_name,
+        phone: p.contact_phone_e164,
+        position: p.primary_pos,
+        spots: p.spots,
+        totalPaid: p.total_inr,
+        status: p.status,
+        payMethod: p.pay_method,
+        createdAt: new Date(p.created_at).toISOString(),
+        ticketCode: p.ticket_code,
+      };
+    });
   }
 
   return NextResponse.json({
     ok: true,
     requestId,
-    mode: "supabase",
+    mode: "postgres",
     games,
     tournaments,
-    leaderboard: (lbRes.data ?? []).length > 0 ? lbRes.data : LEADERBOARD,
-    communityVoices: (voicesRes.data ?? []).length > 0 ? voicesRes.data : COMMUNITY_VOICES,
+    leaderboard: lbRows.map((r, i) => ({
+      rank: i + 1,
+      name: r.name,
+      handle: r.handle,
+      zone: r.zone,
+      pos: r.pos,
+      goals: r.goals,
+      cleanSheets: r.clean_sheets,
+      appearances: r.appearances,
+      rating: r.rating,
+    })),
+    communityVoices: voiceRows.map((v) => ({
+      quote: v.quote,
+      author: v.author,
+      role: v.role_label,
+      zone: v.zone,
+    })),
     settings: {
       pitchWeather: settingsMap.pitch_weather_status ?? { state: "dry", label: "All Pitches Dry", alertBanner: null },
       season: settingsMap.active_season ?? { name: "Season 04", label: "SEASON 04 LIVE · DELHI NCR" },
       weather: settingsMap.weather_telemetry ?? { tempC: 21, condition: "CLEAR NIGHT", surfaceLabel: "FIFA PRO TURF" },
       totals: settingsMap.legacy_totals ?? { gamesPerMonth: "120+", verifiedPlayers: "2,400+", floodlitTurfs: 18, avgRating: "4.9" },
     },
-    user: userProfile,
-    passes: userPasses,
+    user,
+    passes,
     walletBalanceInr,
   });
 });

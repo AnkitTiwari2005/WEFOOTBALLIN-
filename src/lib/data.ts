@@ -14,10 +14,12 @@ export interface RosterPlayer {
 
 export interface GameMatch {
   id: string;
+  slug?: string;
   title: string;
   venue: string;
   neighborhood: string;
   zone: CityZone;
+  startsAtIso?: string;
   dayGroup: DayGroup;
   dateLabel: string;
   timeLabel: string;
@@ -27,11 +29,15 @@ export interface GameMatch {
   price: number;
   capacity: number;
   filled: number;
+  status?: string;
+  allowPayAtTurf?: boolean;
   hostName: string;
   hostTag: string;
   surface: string;
   amenities: string[];
   featured?: boolean;
+  lat?: number;
+  lng?: number;
   coordinates: string;
   vibeNote: string;
   roster: RosterPlayer[];
@@ -50,6 +56,8 @@ export interface MatchPass {
   position: Position;
   spots: number;
   totalPaid: number;
+  status?: string;
+  payMethod?: string;
   promoApplied?: string;
   createdAt: string;
   ticketCode: string;
@@ -57,6 +65,7 @@ export interface MatchPass {
 
 export interface TournamentItem {
   id: string;
+  slug?: string;
   name: string;
   season: string;
   tagline: string;
@@ -64,9 +73,12 @@ export interface TournamentItem {
   venue: string;
   format: string;
   teamsCount: number;
+  entryFeeInr?: number;
   prizePool: string;
-  status: "Quarterfinals Live" | "Registration Open" | "Next Sunday" | "Entries Closing";
+  status: string;
   dates: string;
+  allowSoloDraft?: boolean;
+  gstInvoiceAvailable?: boolean;
   highlightStat: { label: string; value: string };
   topScorer: { name: string; team: string; goals: number };
   standings: { pos: number; team: string; p: number; gd: string; pts: number }[];

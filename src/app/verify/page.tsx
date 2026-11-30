@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { CheckCircle2, ShieldAlert, ArrowLeft } from "lucide-react";
-import { isSupabaseConfigured } from "@/lib/env";
+import { dbQueryOne } from "@/lib/db";
+import { isDatabaseConfigured } from "@/lib/env";
 import { verifyQrPayload } from "@/lib/server/crypto";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
 
 export const dynamic = "force-dynamic";
 
@@ -21,18 +21,18 @@ export default async function VerifyQrPage({
   let playerName: string | null = null;
   let matchTitle: string | null = null;
 
-  if (signatureValid && isSupabaseConfigured()) {
-    const db = getSupabaseAdmin();
-    const { data } = await db
-      .from("bookings")
-      .select("status, contact_name, games(title)")
-      .eq("ticket_code", code)
-      .eq("game_id", gameId)
-      .maybeSingle();
+  if (signatureValid && isDatabaseConfigured()) {
+    const data = await dbQueryOne<{ status: string; contact_name: string; title: string }>(
+      `select b.status, b.contact_name, g.title
+         from public.bookings b
+         join public.games g on g.id = b.game_id
+        where b.ticket_code = $1 and b.game_id = $2::uuid`,
+      [code, gameId]
+    );
     if (data) {
       ticketStatus = data.status;
       playerName = data.contact_name;
-      matchTitle = (data.games as unknown as { title?: string })?.title ?? null;
+      matchTitle = data.title;
     }
   }
 

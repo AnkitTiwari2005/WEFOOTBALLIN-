@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { motion, useScroll, useSpring, AnimatePresence } from "framer-motion";
-import { Ticket, Search, Menu, X, ArrowUpRight, Sparkles } from "lucide-react";
+import { Ticket, Search, Menu, X, ArrowUpRight, Sparkles, UserCheck } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { Magnetic } from "@/components/ui/Magnetic";
 import { ease } from "@/lib/tokens";
@@ -16,14 +16,14 @@ const NAV_LINKS = [
 ];
 
 export function Navbar() {
-  const { passes, openPasses, openBooking, games, setCmdOpen, unlockedPromo } = useApp();
+  const { passes, openPasses, openBooking, games, setCmdOpen, unlockedPromo, user, openAuth } = useApp();
   const { scrollYProgress, scrollY } = useScroll();
   const scaleX = useSpring(scrollYProgress, { stiffness: 280, damping: 32, restDelta: 0.001 });
 
   const [scrolled, setScrolled] = useState(false);
   const [activeId, setActiveId] = useState<string>("");
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [countdown, setCountdown] = useState("02:14:38");
+  const [countdown, setCountdown] = useState("TONIGHT");
 
   useEffect(() => {
     const unsub = scrollY.on("change", (v) => {
@@ -51,18 +51,36 @@ export function Navbar() {
     return () => observer.disconnect();
   }, []);
 
-  // Ticking live match kickoff countdown
+  // Live countdown to next scheduled kickoff in Delhi NCR
   useEffect(() => {
-    let secs = 2 * 3600 + 14 * 60 + 38;
-    const iv = setInterval(() => {
-      secs = secs > 0 ? secs - 1 : 2 * 3600 + 45 * 60;
-      const h = String(Math.floor(secs / 3600)).padStart(2, "0");
-      const m = String(Math.floor((secs % 3600) / 60)).padStart(2, "0");
-      const s = String(secs % 60).padStart(2, "0");
+    const nextIso = games.find((g) => g.startsAtIso && new Date(g.startsAtIso).getTime() > Date.now())?.startsAtIso;
+    if (!nextIso) {
+      let secs = 2 * 3600 + 14 * 60 + 38;
+      const iv = setInterval(() => {
+        secs = secs > 0 ? secs - 1 : 2 * 3600 + 45 * 60;
+        const h = String(Math.floor(secs / 3600)).padStart(2, "0");
+        const m = String(Math.floor((secs % 3600) / 60)).padStart(2, "0");
+        const s = String(secs % 60).padStart(2, "0");
+        setCountdown(`${h}:${m}:${s}`);
+      }, 1000);
+      return () => clearInterval(iv);
+    }
+
+    const update = () => {
+      const diffSec = Math.max(0, Math.floor((new Date(nextIso).getTime() - Date.now()) / 1000));
+      if (diffSec === 0) {
+        setCountdown("KICKOFF LIVE");
+        return;
+      }
+      const h = String(Math.floor(diffSec / 3600)).padStart(2, "0");
+      const m = String(Math.floor((diffSec % 3600) / 60)).padStart(2, "0");
+      const s = String(diffSec % 60).padStart(2, "0");
       setCountdown(`${h}:${m}:${s}`);
-    }, 1000);
+    };
+    update();
+    const iv = setInterval(update, 1000);
     return () => clearInterval(iv);
-  }, []);
+  }, [games]);
 
   const featuredGame = games.find((g) => g.filled < g.capacity) ?? games[0];
 
@@ -150,6 +168,15 @@ export function Navbar() {
               <Search className="h-3.5 w-3.5" />
               <span>Find venue</span>
               <kbd className="rounded bg-pitch px-1.5 py-0.5 font-mono text-[10px] text-mute">⌘K</kbd>
+            </button>
+
+            <button
+              type="button"
+              onClick={openAuth}
+              className="hidden h-10 items-center gap-1.5 rounded-full border border-line bg-turf/80 px-3 text-xs font-medium text-chalk transition-colors hover:border-volt hover:text-volt md:inline-flex"
+            >
+              <UserCheck className="h-3.5 w-3.5 text-volt" />
+              <span>{user ? user.fullName.split(" ")[0] : "Sign In"}</span>
             </button>
 
             <button

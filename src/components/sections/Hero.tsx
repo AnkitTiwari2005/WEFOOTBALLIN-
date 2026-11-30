@@ -43,14 +43,17 @@ const lineVariants = {
 export function Hero() {
   const reduce = useReducedMotion();
   const { scrollY } = useScroll();
-  const { games, openBooking } = useApp();
+  const { games, openBooking, platformSettings } = useApp();
   const bgY = useTransform(scrollY, [0, 800], [0, reduce ? 0 : 90]);
   const typed = useTypewriter("PEOPLE.", 850, reduce);
   const init = reduce ? "show" : "hidden";
 
-  const tonightMatch = games[0];
-  const spotsLeft = Math.max(0, tonightMatch.capacity - tonightMatch.filled);
-  const fillPct = Math.round((tonightMatch.filled / tonightMatch.capacity) * 100);
+  const tonightMatch = games.find((g) => g.featured) ?? games[0] ?? null;
+  const spotsLeft = tonightMatch ? Math.max(0, tonightMatch.capacity - tonightMatch.filled) : 0;
+  const fillPct =
+    tonightMatch && tonightMatch.capacity > 0
+      ? Math.round((tonightMatch.filled / tonightMatch.capacity) * 100)
+      : 0;
 
   return (
     <section className="relative isolate flex min-h-[100svh] flex-col justify-end overflow-hidden px-[clamp(1.25rem,4vw,4rem)] pb-10 pt-24 md:pb-12 md:pt-28">
@@ -85,10 +88,10 @@ export function Hero() {
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-volt opacity-75" />
                 <span className="relative inline-flex h-2 w-2 rounded-full bg-volt" />
               </span>
-              SEASON 04 LIVE · DELHI NCR
+              {platformSettings.season.label}
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-chalk/15 bg-pitch/75 px-3.5 py-1.5 font-mono text-[11px] uppercase tracking-wider text-mute backdrop-blur-md">
-              21°C · CLEAR NIGHT · FIFA PRO TURF
+              {platformSettings.weather.tempC}°C · {platformSettings.weather.condition} · {platformSettings.weather.surfaceLabel}
             </span>
           </motion.div>
 
@@ -165,21 +168,22 @@ export function Hero() {
             className="mt-8 flex flex-wrap items-center gap-x-8 gap-y-3 border-t border-chalk/15 pt-5"
           >
             <div className="flex items-baseline gap-2">
-              <span className="font-display text-2xl text-volt md:text-3xl">120+</span>
+              <span className="font-display text-2xl text-volt md:text-3xl">{platformSettings.totals.gamesPerMonth}</span>
               <span className="font-mono text-[11px] uppercase tracking-wider text-mute">Games / Month</span>
             </div>
             <div className="flex items-baseline gap-2">
-              <span className="font-display text-2xl text-chalk md:text-3xl">2,400+</span>
+              <span className="font-display text-2xl text-chalk md:text-3xl">{platformSettings.totals.verifiedPlayers}</span>
               <span className="font-mono text-[11px] uppercase tracking-wider text-mute">Verified Players</span>
             </div>
             <div className="flex items-baseline gap-2">
-              <span className="font-display text-2xl text-chalk md:text-3xl">18</span>
+              <span className="font-display text-2xl text-chalk md:text-3xl">{platformSettings.totals.floodlitTurfs}</span>
               <span className="font-mono text-[11px] uppercase tracking-wider text-mute">Floodlit Turfs</span>
             </div>
           </motion.div>
         </div>
 
         {/* Right: Interactive Tonight's Featured Kickoff Card */}
+        {tonightMatch && (
         <motion.div
           initial={reduce ? false : { opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
@@ -250,6 +254,7 @@ export function Hero() {
             </div>
           </div>
         </motion.div>
+        )}
       </div>
     </section>
   );

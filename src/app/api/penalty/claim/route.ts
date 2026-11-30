@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
-import { isSupabaseConfigured } from "@/lib/env";
+import { getDbPool } from "@/lib/db";
+import { isDatabaseConfigured } from "@/lib/env";
+import { getSessionUser } from "@/lib/server/auth";
 import { verifyPenaltySession } from "@/lib/server/crypto";
 import { AppError, withApiHandler } from "@/lib/server/errors";
 import { enforceRateLimit, getClientIp } from "@/lib/server/ratelimit";
 import { verifyTurnstileToken } from "@/lib/server/turnstile";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { getSupabaseServer } from "@/lib/supabase/server";
 import { PenaltyClaimInputSchema } from "@/lib/validators/common";
 
 export const POST = withApiHandler("penalty.claim", async (req, { requestId }) => {
@@ -25,34 +25,25 @@ export const POST = withApiHandler("penalty.claim", async (req, { requestId }) =
     throw new AppError("ERR_FORBIDDEN", check.reason ?? "Invalid penalty session.", 403);
   }
 
-  if (isSupabaseConfigured()) {
-    const db = getSupabaseAdmin();
-    const ssr = getSupabaseServer();
-    const authRes = ssr ? await ssr.auth.getUser() : { data: { user: null } };
-    const userId = authRes.data.user?.id ?? null;
+  if (isDatabaseConfigured()) {
+    const user = await getSessionUser();
+    const pool = getDbPool();
+    await pool.query(
+      `insert into public.penalty_unlocks (user_id, phone_e164, session_nonce, round_goals, streak, promo_code)
+       values ($1, $2, $3, $4, $5, 'TOPBINS50')
+       on conflict (session_nonce) do nothing`,
+      [user?.id ?? null, user?.phoneE164 ?? null, check.nonce, input.roundGoals, input.streak]
+    );
 
-    await db
-      .from("penalty_unlocks")
-      .upsert(
-        {
-          user_id: userId,
-          session_nonce: check.nonce,
-          round_goals: input.roundGoals,
-          streak: input.streak,
-          promo_code: "TOPBINS50",
-        },
-        { onConflict: "session_nonce", ignoreDuplicates: true }
+    if (user) {
+      await pool.query(
+        `update public.profiles
+            set best_penalty_streak = greatest(best_penalty_streak, $2),
+                penalty_goals = penalty_goals + $3,
+                updated_at = now()
+          where id = $1`,
+        [user.id, input.streak, input.roundGoals]
       );
-
-    if (userId) {
-      const { data: prof } = await db
-        .from("profiles")
-        .select("best_penalty_streak")
-        .eq("id", userId)
-        .maybeSingle();
-      if (prof && input.streak > (prof.best_penalty_streak ?? 0)) {
-        await db.from("profiles").update({ best_penalty_streak: input.streak }).eq("id", userId);
-      }
     }
   }
 

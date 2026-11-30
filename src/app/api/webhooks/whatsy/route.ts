@@ -1,9 +1,9 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
-import { getEnv, isSupabaseConfigured } from "@/lib/env";
+import { dbQueryOne, getDbPool } from "@/lib/db";
+import { getEnv, isDatabaseConfigured } from "@/lib/env";
 import { AppError, withApiHandler } from "@/lib/server/errors";
 import { normalizePhoneE164 } from "@/lib/validators/common";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { enqueueWhatsAppNotification } from "@/lib/whatsapp/outbox";
 
 export const POST = withApiHandler("webhooks.whatsy", async (req, { requestId }) => {
@@ -22,7 +22,7 @@ export const POST = withApiHandler("webhooks.whatsy", async (req, { requestId })
 
   const payload = JSON.parse(rawBody) as { from?: string; text?: string };
   const bodyText = (payload.text ?? "").trim().toUpperCase();
-  if (!payload.from || !bodyText || !isSupabaseConfigured()) {
+  if (!payload.from || !bodyText || !isDatabaseConfigured()) {
     return NextResponse.json({ ok: true, requestId, ignored: true });
   }
 
@@ -33,34 +33,39 @@ export const POST = withApiHandler("webhooks.whatsy", async (req, { requestId })
     return NextResponse.json({ ok: true, requestId, ignored: true });
   }
 
-  const db = getSupabaseAdmin();
-
   if (bodyText === "STOP" || bodyText === "UNSUBSCRIBE") {
-    await db.from("profiles").update({ whatsapp_opted_out: true }).eq("phone_e164", phoneE164);
+    await getDbPool().query(`update public.profiles set whatsapp_opted_out = true where phone_e164 = $1`, [
+      phoneE164,
+    ]);
     return NextResponse.json({ ok: true, requestId, action: "opted_out" });
   }
 
   if (bodyText === "PASS" || bodyText === "TICKET" || bodyText === "LOCATION" || bodyText === "PIN") {
-    const { data: latest } = await db
-      .from("bookings")
-      .select("ticket_code, games(title, starts_at, venues(name, lat, lng))")
-      .eq("contact_phone_e164", phoneE164)
-      .in("status", ["CONFIRMED", "RESERVED_TURF"])
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    const latest = await dbQueryOne<{
+      ticket_code: string;
+      title: string;
+      venue_name: string;
+      lat: number;
+      lng: number;
+    }>(
+      `select b.ticket_code, g.title, v.name as venue_name, v.lat, v.lng
+         from public.bookings b
+         join public.games g on g.id = b.game_id
+         join public.venues v on v.id = g.venue_id
+        where b.contact_phone_e164 = $1
+          and b.status in ('CONFIRMED', 'RESERVED_TURF')
+        order by b.created_at desc
+        limit 1`,
+      [phoneE164]
+    );
 
-    if (latest?.games) {
-      const g = latest.games as unknown as {
-        title: string;
-        venues?: { name: string; lat: number; lng: number };
-      };
-      const mapPin = g.venues ? `https://maps.google.com/?q=${g.venues.lat},${g.venues.lng}` : "";
+    if (latest) {
+      const mapPin = `https://maps.google.com/?q=${latest.lat},${latest.lng}`;
       await enqueueWhatsAppNotification({
         toE164: phoneE164,
         eventType: "WHATSAPP_BOT_REPLY",
         dedupeKey: `bot:${phoneE164}:${Date.now()}`,
-        text: `Active Pass: ${latest.ticket_code} for ${g.title} at ${g.venues?.name ?? "Turf"}. ${mapPin ? `Pin: ${mapPin}` : ""}`,
+        text: `Active Pass: ${latest.ticket_code} for ${latest.title} at ${latest.venue_name}. Pin: ${mapPin}`,
       });
     }
   }

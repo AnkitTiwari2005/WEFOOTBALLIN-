@@ -3,8 +3,34 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { CheckCircle2, Sparkles, X, AlertCircle } from "lucide-react";
-import { GAMES, type GameMatch, type MatchPass, type Position } from "@/lib/data";
+import {
+  COMMUNITY_VOICES,
+  GAMES,
+  LEADERBOARD,
+  TOURNAMENTS,
+  type GameMatch,
+  type LeaderboardEntry,
+  type MatchPass,
+  type Position,
+  type TournamentItem,
+} from "@/lib/data";
 import { ease } from "@/lib/tokens";
+
+export interface AppUser {
+  id: string;
+  fullName: string;
+  phoneE164: string | null;
+  phoneVerified: boolean;
+  role: "player" | "host" | "ops_admin";
+  bestPenaltyStreak: number;
+}
+
+export interface PlatformSettingsState {
+  pitchWeather: { state: string; label: string; alertBanner?: string | null };
+  season: { name: string; label: string };
+  weather: { tempC: number; condition: string; surfaceLabel: string };
+  totals: { gamesPerMonth: string; verifiedPlayers: string; floodlitTurfs: number; avgRating: string };
+}
 
 interface ToastItem {
   id: string;
@@ -22,21 +48,47 @@ interface BookPayload {
   promoCode?: string;
 }
 
-interface AppContextValue {
+interface BootstrapResponse {
+  ok: boolean;
+  mode: "postgres" | "demo";
   games: GameMatch[];
+  tournaments: TournamentItem[];
+  leaderboard: LeaderboardEntry[];
+  communityVoices: typeof COMMUNITY_VOICES;
+  settings: PlatformSettingsState;
+  user: AppUser | null;
+  passes: MatchPass[];
+  walletBalanceInr: number;
+}
+
+interface AppContextValue {
+  backendMode: "postgres" | "demo";
+  games: GameMatch[];
+  tournaments: TournamentItem[];
+  leaderboard: LeaderboardEntry[];
+  communityVoices: typeof COMMUNITY_VOICES;
+  platformSettings: PlatformSettingsState;
+  user: AppUser | null;
+  walletBalanceInr: number;
   passes: MatchPass[];
   selectedGame: GameMatch | null;
   isBookingOpen: boolean;
   isPassesOpen: boolean;
   isCmdOpen: boolean;
+  isAuthOpen: boolean;
   unlockedPromo: boolean;
   openBooking: (gameId: string) => void;
   closeBooking: () => void;
   openPasses: () => void;
   closePasses: () => void;
+  openAuth: () => void;
+  closeAuth: () => void;
   setCmdOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  bookMatch: (payload: BookPayload) => MatchPass | null;
-  cancelPass: (passId: string) => void;
+  refreshBootstrap: () => Promise<void>;
+  bookMatchDemo: (payload: BookPayload) => MatchPass | null;
+  addServerPass: (pass: MatchPass) => void;
+  cancelPass: (passIdOrCode: string) => Promise<void>;
+  logout: () => Promise<void>;
   unlockPromo: () => void;
   notify: (title: string, description?: string, tone?: "volt" | "flare") => void;
 }
@@ -46,59 +98,87 @@ const AppContext = createContext<AppContextValue | null>(null);
 const PASSES_KEY = "wf_passes_v1";
 const PROMO_KEY = "wf_promo_topbins50";
 
+const DEFAULT_SETTINGS: PlatformSettingsState = {
+  pitchWeather: { state: "dry", label: "All Pitches Dry", alertBanner: null },
+  season: { name: "Season 04", label: "SEASON 04 LIVE · DELHI NCR" },
+  weather: { tempC: 21, condition: "CLEAR NIGHT", surfaceLabel: "FIFA PRO TURF" },
+  totals: { gamesPerMonth: "120+", verifiedPlayers: "2,400+", floodlitTurfs: 18, avgRating: "4.9" },
+};
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
+  const [backendMode, setBackendMode] = useState<"postgres" | "demo">("demo");
   const [games, setGames] = useState<GameMatch[]>(GAMES);
+  const [tournaments, setTournaments] = useState<TournamentItem[]>(TOURNAMENTS);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>(LEADERBOARD);
+  const [communityVoices, setCommunityVoices] = useState(COMMUNITY_VOICES);
+  const [platformSettings, setPlatformSettings] = useState<PlatformSettingsState>(DEFAULT_SETTINGS);
+  const [user, setUser] = useState<AppUser | null>(null);
+  const [walletBalanceInr, setWalletBalanceInr] = useState(0);
   const [passes, setPasses] = useState<MatchPass[]>([]);
+
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
   const [isPassesOpen, setIsPassesOpen] = useState(false);
   const [isCmdOpen, setIsCmdOpen] = useState(false);
+  const [isAuthOpen, setIsAuthOpen] = useState(false);
   const [unlockedPromo, setUnlockedPromo] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  useEffect(() => {
+  const mergeLocalGuestPasses = useCallback((serverPasses: MatchPass[], isSignedIn: boolean) => {
     try {
-      const savedPasses = localStorage.getItem(PASSES_KEY);
-      if (savedPasses) {
-        const parsed = JSON.parse(savedPasses) as MatchPass[];
-        setPasses(parsed);
-        // Reflect persisted passes in available spots
-        if (parsed.length > 0) {
-          setGames((prev) =>
-            prev.map((g) => {
-              const userSpots = parsed.filter((p) => p.gameId === g.id).reduce((sum, p) => sum + p.spots, 0);
-              if (!userSpots) return g;
-              const userPlayers = parsed
-                .filter((p) => p.gameId === g.id)
-                .map((p) => ({
-                  name: `${p.playerName} (You)`,
-                  initials: p.playerName
-                    .split(" ")
-                    .map((s) => s[0])
-                    .join("")
-                    .slice(0, 2)
-                    .toUpperCase(),
-                  pos: p.position,
-                  team: (g.filled % 2 === 0 ? "Volt" : "Chalk") as "Volt" | "Chalk",
-                  matches: 1,
-                }));
-              return {
-                ...g,
-                filled: Math.min(g.capacity, g.filled + userSpots),
-                roster: [...g.roster, ...userPlayers],
-              };
-            })
-          );
-        }
+      const saved = localStorage.getItem(PASSES_KEY);
+      if (!saved) {
+        setPasses(serverPasses);
+        return;
       }
+      const parsed = JSON.parse(saved) as MatchPass[];
+      if (isSignedIn) {
+        const codes = new Set(serverPasses.map((p) => p.ticketCode));
+        const unmerged = parsed.filter((p) => !codes.has(p.ticketCode));
+        setPasses([...serverPasses, ...unmerged]);
+      } else {
+        setPasses(parsed);
+      }
+    } catch {
+      setPasses(serverPasses);
+    }
+  }, []);
+
+  const refreshBootstrap = useCallback(async () => {
+    try {
+      const res = await fetch("/api/bootstrap", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as BootstrapResponse;
+      if (!data.ok) return;
+
+      setBackendMode(data.mode);
+      if (data.games?.length) setGames(data.games);
+      if (data.tournaments?.length) setTournaments(data.tournaments);
+      if (data.leaderboard?.length) setLeaderboard(data.leaderboard);
+      if (data.communityVoices?.length) setCommunityVoices(data.communityVoices);
+      if (data.settings) setPlatformSettings(data.settings);
+      setUser(data.user ?? null);
+      setWalletBalanceInr(data.walletBalanceInr ?? 0);
+      mergeLocalGuestPasses(data.passes ?? [], Boolean(data.user));
+    } catch {
+      // Keep fallback data on transient offline state
+    }
+  }, [mergeLocalGuestPasses]);
+
+  useEffect(() => {
+    void refreshBootstrap();
+    try {
       if (localStorage.getItem(PROMO_KEY) === "1") {
         setUnlockedPromo(true);
       }
     } catch {
-      // ignore storage errors
+      // ignore
     }
-  }, []);
+    const interval = setInterval(() => {
+      if (document.visibilityState === "visible") void refreshBootstrap();
+    }, 30_000);
+    return () => clearInterval(interval);
+  }, [refreshBootstrap]);
 
-  // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -107,6 +187,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       if (e.key === "Escape") {
         setIsCmdOpen(false);
+        setIsAuthOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -118,7 +199,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => [...prev.slice(-2), { id, title, description, tone }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, 4800);
   }, []);
 
   const unlockPromo = useCallback(() => {
@@ -129,7 +210,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         } catch {
           // ignore
         }
-        notify("Reward Unlocked: TOPBINS50", "₹50 off automatically available on your next match booking.");
+        notify("Reward Unlocked: TOPBINS50", "₹50 off available on your next match booking.");
       }
       return true;
     });
@@ -138,6 +219,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const openBooking = useCallback((gameId: string) => {
     setIsPassesOpen(false);
     setIsCmdOpen(false);
+    setIsAuthOpen(false);
     setSelectedGameId(gameId);
   }, []);
 
@@ -146,12 +228,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const openPasses = useCallback(() => {
     setSelectedGameId(null);
     setIsCmdOpen(false);
+    setIsAuthOpen(false);
     setIsPassesOpen(true);
   }, []);
 
   const closePasses = useCallback(() => setIsPassesOpen(false), []);
+  const openAuth = useCallback(() => setIsAuthOpen(true), []);
+  const closeAuth = useCallback(() => setIsAuthOpen(false), []);
 
-  const bookMatch = useCallback(
+  const addServerPass = useCallback((pass: MatchPass) => {
+    setPasses((prev) => {
+      const next = [pass, ...prev.filter((p) => p.ticketCode !== pass.ticketCode)];
+      try {
+        localStorage.setItem(PASSES_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const bookMatchDemo = useCallback(
     ({ gameId, playerName, phone, position, spots, promoCode }: BookPayload): MatchPass | null => {
       const target = games.find((g) => g.id === gameId);
       if (!target) return null;
@@ -177,58 +274,60 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ticketCode,
       };
 
-      setPasses((prev) => {
-        const next = [pass, ...prev];
-        try {
-          localStorage.setItem(PASSES_KEY, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
-        return next;
-      });
-
-      const initials =
-        playerName
-          .trim()
-          .split(/\s+/)
-          .map((s) => s[0])
-          .join("")
-          .slice(0, 2)
-          .toUpperCase() || "YO";
-
-      setGames((prev) =>
-        prev.map((g) =>
-          g.id === gameId
-            ? {
-                ...g,
-                filled: Math.min(g.capacity, g.filled + spots),
-                roster: [
-                  ...g.roster,
-                  {
-                    name: `${playerName.split(" ")[0]} (You)`,
-                    initials,
-                    pos: position,
-                    team: g.filled % 2 === 0 ? "Volt" : "Chalk",
-                    matches: 1,
-                  },
-                ],
-              }
-            : g
-        )
-      );
-
+      addServerPass(pass);
       notify("Match Pass Confirmed", `${spots} spot${spots > 1 ? "s" : ""} locked for ${target.venue}`);
       return pass;
     },
-    [games, notify]
+    [addServerPass, games, notify]
   );
 
   const cancelPass = useCallback(
-    (passId: string) => {
-      const target = passes.find((p) => p.id === passId);
+    async (passIdOrCode: string) => {
+      const target = passes.find((p) => p.id === passIdOrCode || p.ticketCode === passIdOrCode);
       if (!target) return;
+
+      if (backendMode === "postgres" && user) {
+        const res = await fetch(`/api/passes/${encodeURIComponent(target.ticketCode)}/cancel`, {
+          method: "POST",
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          refundInr?: number;
+          waitlistNotified?: boolean;
+          error?: { message?: string };
+        };
+        if (!res.ok || !body.ok) {
+          notify("Could not release pass", body.error?.message ?? "Please verify WhatsApp ownership first.", "flare");
+          return;
+        }
+        setPasses((prev) => {
+          const next = prev.filter((p) => p.ticketCode !== target.ticketCode);
+          try {
+            localStorage.setItem(PASSES_KEY, JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+        notify(
+          "Spot Released",
+          body.refundInr && body.refundInr > 0
+            ? `₹${body.refundInr} refund queued automatically via Razorpay.`
+            : `Spot at ${target.venue} returned to pitch pool.`,
+          "volt"
+        );
+        await refreshBootstrap();
+        return;
+      }
+
+      if (backendMode === "postgres" && !user) {
+        notify("Sign in required", "Verify your WhatsApp number to cancel and trigger automatic refunds.", "flare");
+        openAuth();
+        return;
+      }
+
       setPasses((prev) => {
-        const next = prev.filter((p) => p.id !== passId);
+        const next = prev.filter((p) => p.id !== target.id);
         try {
           localStorage.setItem(PASSES_KEY, JSON.stringify(next));
         } catch {
@@ -236,44 +335,51 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         return next;
       });
-
-      setGames((prev) =>
-        prev.map((g) => {
-          if (g.id !== target.gameId) return g;
-          const idx = g.roster.findLastIndex((r) => r.name.includes("(You)"));
-          const newRoster = idx >= 0 ? g.roster.filter((_, i) => i !== idx) : g.roster;
-          return {
-            ...g,
-            filled: Math.max(0, g.filled - target.spots),
-            roster: newRoster,
-          };
-        })
-      );
-
-      notify("Pass Released", `Your spot at ${target.venue} was released back to the pitch.`, "flare");
+      notify("Pass Released", `Your spot at ${target.venue} was released.`, "flare");
     },
-    [passes, notify]
+    [backendMode, notify, openAuth, passes, refreshBootstrap, user]
   );
+
+  const logout = useCallback(async () => {
+    await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    setUser(null);
+    setWalletBalanceInr(0);
+    await refreshBootstrap();
+    notify("Signed out", "Your browser session has been cleared.");
+  }, [notify, refreshBootstrap]);
 
   const selectedGame = games.find((g) => g.id === selectedGameId) ?? null;
 
   return (
     <AppContext.Provider
       value={{
+        backendMode,
         games,
+        tournaments,
+        leaderboard,
+        communityVoices,
+        platformSettings,
+        user,
+        walletBalanceInr,
         passes,
         selectedGame,
         isBookingOpen: Boolean(selectedGame),
         isPassesOpen,
         isCmdOpen,
+        isAuthOpen,
         unlockedPromo,
         openBooking,
         closeBooking,
         openPasses,
         closePasses,
+        openAuth,
+        closeAuth,
         setCmdOpen: setIsCmdOpen,
-        bookMatch,
+        refreshBootstrap,
+        bookMatchDemo,
+        addServerPass,
         cancelPass,
+        logout,
         unlockPromo,
         notify,
       }}
@@ -283,7 +389,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       {/* Floating Stadium Toast Stack */}
       <div
         aria-live="polite"
-        className="pointer-events-none fixed bottom-5 right-5 z-[110] flex w-full max-w-sm flex-col gap-2.5 px-4 sm:px-0"
+        className="pointer-events-none fixed bottom-5 right-5 z-[140] flex w-full max-w-sm flex-col gap-2.5 px-4 sm:px-0"
       >
         <AnimatePresence>
           {toasts.map((t) => (
@@ -304,7 +410,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   t.tone === "flare" ? "bg-flare/15 text-flare" : "bg-volt/15 text-volt"
                 }`}
               >
-                {t.tone === "flare" ? <AlertCircle className="h-4 w-4" /> : t.title.includes("Reward") ? <Sparkles className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />}
+                {t.tone === "flare" ? (
+                  <AlertCircle className="h-4 w-4" />
+                ) : t.title.includes("Reward") ? (
+                  <Sparkles className="h-4 w-4" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4" />
+                )}
               </div>
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-semibold leading-tight text-chalk">{t.title}</p>

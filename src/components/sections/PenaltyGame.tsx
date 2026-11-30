@@ -85,6 +85,8 @@ export function PenaltyGame() {
   const [msg, setMsg] = useState("Aim anywhere inside the goal and fire.");
   const soundRef = useRef(true);
   const displayFont = useRef("Impact, sans-serif");
+  const penaltySessionToken = useRef<string | null>(null);
+  const unlockedRemote = useRef(false);
   soundRef.current = sound;
 
   useEffect(() => {
@@ -94,6 +96,12 @@ export function PenaltyGame() {
     } catch {
       // ignore
     }
+    fetch("/api/penalty/session", { method: "POST" })
+      .then((r) => r.json())
+      .then((d: { ok?: boolean; sessionToken?: string }) => {
+        if (d.ok && d.sessionToken) penaltySessionToken.current = d.sessionToken;
+      })
+      .catch(() => {});
   }, []);
 
   const ensureAudio = useCallback(() => {
@@ -321,13 +329,41 @@ export function PenaltyGame() {
           const writeIdx = idx === -1 ? 0 : idx;
           next[writeIdx] = scored ? "goal" : "miss";
           const roundGoals = next.filter((x) => x === "goal").length;
-          if (roundGoals >= 4) unlockPromo();
+          if (roundGoals >= 4) {
+            unlockPromo();
+            if (!unlockedRemote.current && penaltySessionToken.current) {
+              unlockedRemote.current = true;
+              void fetch("/api/penalty/claim", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  sessionToken: penaltySessionToken.current,
+                  roundGoals,
+                  streak: roundGoals,
+                }),
+              }).catch(() => {});
+            }
+          }
           return next;
         });
 
         setStreak((cur) => {
           const next = scored ? cur + 1 : 0;
-          if (next >= 3) unlockPromo();
+          if (next >= 3) {
+            unlockPromo();
+            if (!unlockedRemote.current && penaltySessionToken.current) {
+              unlockedRemote.current = true;
+              void fetch("/api/penalty/claim", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  sessionToken: penaltySessionToken.current,
+                  roundGoals: Math.min(5, next),
+                  streak: next,
+                }),
+              }).catch(() => {});
+            }
+          }
           setBestStreak((b) => {
             const updated = Math.max(b, next);
             try {

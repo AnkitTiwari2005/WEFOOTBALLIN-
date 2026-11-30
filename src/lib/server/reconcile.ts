@@ -1,15 +1,15 @@
-import { getEnv, isRazorpayConfigured, isSupabaseConfigured } from "@/lib/env";
+import { dbQuery, dbQueryOne, getDbPool } from "@/lib/db";
+import { getEnv, isDatabaseConfigured, isRazorpayConfigured } from "@/lib/env";
 import { getRazorpayClient, issueRazorpayRefund } from "@/lib/server/razorpay";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { getWhatsAppAdapter } from "@/lib/whatsapp/adapter";
 import { dispatchOutboxRow } from "@/lib/whatsapp/outbox";
 
 export async function runScheduledReconciliation() {
-  if (!isSupabaseConfigured()) {
-    return { skipped: true, reason: "Supabase unconfigured" };
+  if (!isDatabaseConfigured()) {
+    return { skipped: true, reason: "Database unconfigured" };
   }
 
-  const db = getSupabaseAdmin();
+  const pool = getDbPool();
   const summary = {
     reconciledOrders: 0,
     expiredHolds: 0,
@@ -18,83 +18,70 @@ export async function runScheduledReconciliation() {
     whatsyHealthy: true,
   };
 
-  // 1. Reconcile stale HOLDs (>12 mins old) against Razorpay before expiring!
-  const cutoff = new Date(Date.now() - 12 * 60_000).toISOString();
-  const { data: staleHolds } = await db
-    .from("bookings")
-    .select("id, game_id, razorpay_order_id")
-    .eq("status", "HOLD")
-    .lt("created_at", cutoff)
-    .limit(25);
+  const staleHolds = await dbQuery<{ id: string; game_id: string; razorpay_order_id: string | null }>(
+    `select id, game_id, razorpay_order_id
+       from public.bookings
+      where status = 'HOLD' and created_at < now() - interval '12 minutes'
+      limit 25`
+  );
 
-  const affectedGameIds = new Set<string>();
+  const affectedGames = new Set<string>();
 
-  for (const hold of staleHolds ?? []) {
-    affectedGameIds.add(hold.game_id);
+  for (const hold of staleHolds) {
+    affectedGames.add(hold.game_id);
     if (hold.razorpay_order_id && isRazorpayConfigured()) {
       try {
-        const rzp = getRazorpayClient();
-        const payments = await rzp.orders.fetchPayments(hold.razorpay_order_id);
+        const payments = await getRazorpayClient().orders.fetchPayments(hold.razorpay_order_id);
         const captured = (payments.items ?? []).find((p) => p.status === "captured");
         if (captured) {
-          const { data: res } = await db.rpc("rpc_confirm_paid_booking", {
-            p_razorpay_order_id: hold.razorpay_order_id,
-            p_razorpay_payment_id: captured.id,
-            p_slots_json: [],
-          });
-          const outcome = (res as { outcome?: string; refundId?: string; bookingId?: string; amountInr?: number }) ?? {};
-          if (outcome.outcome === "OVERBOOKED_REFUNDED" && outcome.refundId) {
+          const res = await dbQueryOne<{ out: { outcome?: string; refundId?: string; bookingId?: string; amountInr?: number } }>(
+            `select public.rpc_confirm_paid_booking($1, $2, '[]'::jsonb) as out`,
+            [hold.razorpay_order_id, captured.id]
+          );
+          const out = res?.out ?? {};
+          if (out.outcome === "OVERBOOKED_REFUNDED" && out.refundId) {
             await issueRazorpayRefund({
               paymentId: captured.id,
-              amountInr: outcome.amountInr ?? 0,
+              amountInr: out.amountInr ?? 0,
               reason: "OVERBOOK_COMPENSATION",
-              bookingId: outcome.bookingId ?? hold.id,
+              bookingId: out.bookingId ?? hold.id,
             });
           }
           summary.reconciledOrders++;
           continue;
         }
       } catch (err) {
-        console.error("Razorpay order reconciliation lookup error:", err);
+        console.error("Reconcile Razorpay order error:", err);
       }
     }
     summary.expiredHolds++;
   }
 
-  for (const gameId of Array.from(affectedGameIds)) {
-    await db.rpc("fn_reap_and_count_occupied", { p_game_id: gameId });
+  for (const gameId of Array.from(affectedGames)) {
+    await pool.query(`select public.fn_reap_and_count_occupied($1)`, [gameId]);
   }
 
-  // 2. Expire unclaimed waitlist offers
-  const { data: expiredOffers } = await db
-    .from("waitlist_entries")
-    .update({ status: "EXPIRED" })
-    .eq("status", "OFFERED")
-    .lt("offer_expires_at", new Date().toISOString())
-    .select("id");
-  summary.expiredWaitlist = (expiredOffers ?? []).length;
+  const expWait = await dbQuery<{ id: string }>(
+    `update public.waitlist_entries
+        set status = 'EXPIRED'
+      where status = 'OFFERED' and offer_expires_at < now()
+     returning id`
+  );
+  summary.expiredWaitlist = expWait.length;
 
-  // 3. Retry pending / retrying notification_outbox rows
-  const { data: outboxRows } = await db
-    .from("notification_outbox")
-    .select("id")
-    .in("status", ["PENDING", "RETRYING"])
-    .lte("next_retry_at", new Date().toISOString())
-    .limit(20);
-
-  for (const row of outboxRows ?? []) {
+  const outboxRows = await dbQuery<{ id: string }>(
+    `select id from public.notification_outbox
+      where status in ('PENDING', 'RETRYING') and next_retry_at <= now()
+      limit 20`
+  );
+  for (const row of outboxRows) {
     await dispatchOutboxRow(row.id);
     summary.outboxRetried++;
   }
 
-  // 4. Whatsy session heartbeat monitor
-  const env = getEnv();
-  if (env.WHATSAPP_PROVIDER === "whatsy") {
-    const health = await getWhatsAppAdapter().healthCheck();
-    summary.whatsyHealthy = health.ok;
-    if (!health.ok) {
-      console.error("ALERT: Whatsy WhatsApp session health check failed:", health.detail);
-    }
+  if (getEnv().WHATSAPP_PROVIDER === "whatsy") {
+    const h = await getWhatsAppAdapter().healthCheck();
+    summary.whatsyHealthy = h.ok;
   }
 
   return summary;

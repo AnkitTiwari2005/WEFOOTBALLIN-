@@ -2,6 +2,7 @@ import { Navbar } from "@/components/ui/Navbar";
 import { CommandPalette } from "@/components/ui/CommandPalette";
 import { RegistrationDrawer } from "@/components/ui/RegistrationDrawer";
 import { PassesDrawer } from "@/components/ui/PassesDrawer";
+import { AuthModal } from "@/components/ui/AuthModal";
 import { Hero } from "@/components/sections/Hero";
 import { Marquee } from "@/components/sections/Marquee";
 import { GamesSection } from "@/components/sections/GamesSection";
@@ -28,6 +29,7 @@ export default function Home() {
       <RegistrationDrawer />
       <PassesDrawer />
       <CommandPalette />
+      <AuthModal />
     </>
   );
 }

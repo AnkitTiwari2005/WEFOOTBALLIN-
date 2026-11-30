@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
+import { dbQueryOne, getDbPool } from "@/lib/db";
 import { getEnv } from "@/lib/env";
 import { verifyRazorpayWebhookSignature } from "@/lib/server/crypto";
 import { AppError, withApiHandler } from "@/lib/server/errors";
 import { issueRazorpayRefund } from "@/lib/server/razorpay";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { enqueueWhatsAppNotification } from "@/lib/whatsapp/outbox";
 
 interface RazorpayWebhookPayload {
@@ -11,7 +11,7 @@ interface RazorpayWebhookPayload {
   payload?: {
     payment?: { entity?: { id: string; order_id?: string } };
     order?: { entity?: { id: string } };
-    refund?: { entity?: { id: string; payment_id?: string } };
+    refund?: { entity?: { id: string } };
   };
 }
 
@@ -27,65 +27,49 @@ export const POST = withApiHandler("webhooks.razorpay", async (req, { requestId 
   }
 
   const rawBody = await req.text();
-  const isValid = verifyRazorpayWebhookSignature({
-    rawBody,
-    signature,
-    webhookSecret: env.RAZORPAY_WEBHOOK_SECRET,
-  });
-
-  if (!isValid) {
+  if (!verifyRazorpayWebhookSignature({ rawBody, signature, webhookSecret: env.RAZORPAY_WEBHOOK_SECRET })) {
     throw new AppError("ERR_PAYMENT_SIGNATURE", "Webhook HMAC verification failed.", 401);
   }
 
   const eventId = req.headers.get("x-razorpay-event-id") ?? `wh_${Date.now()}`;
-  const body = JSON.parse(rawBody) as RazorpayWebhookPayload;
-  const db = getSupabaseAdmin();
-
-  const { data: existing } = await db.from("payment_events").select("id").eq("id", eventId).maybeSingle();
+  const existing = await dbQueryOne<{ id: string }>(`select id from public.payment_events where id = $1`, [eventId]);
   if (existing) {
     return NextResponse.json({ ok: true, requestId, deduplicated: true });
   }
 
+  const body = JSON.parse(rawBody) as RazorpayWebhookPayload;
   const paymentEntity = body.payload?.payment?.entity;
   const orderId = paymentEntity?.order_id ?? body.payload?.order?.entity?.id;
   const paymentId = paymentEntity?.id;
+  const pool = getDbPool();
 
-  await db.from("payment_events").insert({
-    id: eventId,
-    event_type: body.event,
-    razorpay_order_id: orderId ?? null,
-    razorpay_payment_id: paymentId ?? null,
-    payload: body,
-  });
+  await pool.query(
+    `insert into public.payment_events (id, event_type, razorpay_order_id, razorpay_payment_id, payload)
+     values ($1, $2, $3, $4, $5::jsonb)`,
+    [eventId, body.event, orderId ?? null, paymentId ?? null, rawBody]
+  );
 
   if ((body.event === "payment.captured" || body.event === "order.paid") && orderId && paymentId) {
-    const { data, error } = await db.rpc("rpc_confirm_paid_booking", {
-      p_razorpay_order_id: orderId,
-      p_razorpay_payment_id: paymentId,
-      p_slots_json: [],
-    });
+    const row = await dbQueryOne<{
+      data: {
+        outcome: string;
+        bookingId: string;
+        ticketCode?: string;
+        phone?: string;
+        refundId?: string;
+        amountInr?: number;
+      };
+    }>(`select public.rpc_confirm_paid_booking($1, $2, '[]'::jsonb) as data`, [orderId, paymentId]);
 
-    if (error) {
-      throw new AppError("ERR_INTERNAL", `Webhook confirm failed: ${error.message}`, 500, { retryable: true });
-    }
-
-    const res = data as {
-      outcome: string;
-      bookingId: string;
-      ticketCode?: string;
-      phone?: string;
-      refundId?: string;
-      amountInr?: number;
-    };
-
-    if (res.outcome === "CONFIRMED" && res.phone && res.ticketCode) {
+    const res = row?.data;
+    if (res?.outcome === "CONFIRMED" && res.phone && res.ticketCode) {
       await enqueueWhatsAppNotification({
         toE164: res.phone,
         eventType: "BOOKING_CONFIRMED",
         dedupeKey: `confirmed:${res.bookingId}`,
         text: `You're on the teamsheet! WEFOOTBALLIN' Pass: ${res.ticketCode}. Ticket: ${env.NEXT_PUBLIC_APP_URL}/passes/${res.ticketCode}`,
       });
-    } else if (res.outcome === "OVERBOOKED_REFUNDED" && res.refundId) {
+    } else if (res?.outcome === "OVERBOOKED_REFUNDED" && res.refundId) {
       try {
         const rzpRefund = await issueRazorpayRefund({
           paymentId,
@@ -93,38 +77,37 @@ export const POST = withApiHandler("webhooks.razorpay", async (req, { requestId 
           reason: "OVERBOOK_COMPENSATION",
           bookingId: res.bookingId,
         });
-        await db
-          .from("refunds")
-          .update({ status: "PROCESSED", razorpay_refund_id: rzpRefund.id, processed_at: new Date().toISOString() })
-          .eq("id", res.refundId);
+        await pool.query(
+          `update public.refunds set status = 'PROCESSED', razorpay_refund_id = $2, processed_at = now() where id = $1`,
+          [res.refundId, rzpRefund.id]
+        );
       } catch (refundErr) {
-        await db
-          .from("refunds")
-          .update({ status: "FAILED", attempts: 1, last_error: refundErr instanceof Error ? refundErr.message : "Refund fail" })
-          .eq("id", res.refundId);
+        await pool.query(
+          `update public.refunds set status = 'FAILED', attempts = 1, last_error = $2 where id = $1`,
+          [res.refundId, refundErr instanceof Error ? refundErr.message : "Refund fail"]
+        );
       }
     }
   }
 
   if (body.event === "payment.failed" && orderId) {
-    const { data: failedBooking } = await db
-      .from("bookings")
-      .update({ status: "EXPIRED", hold_expires_at: new Date().toISOString() })
-      .eq("razorpay_order_id", orderId)
-      .eq("status", "HOLD")
-      .select("game_id")
-      .maybeSingle();
-
-    if (failedBooking?.game_id) {
-      await db.rpc("fn_reap_and_count_occupied", { p_game_id: failedBooking.game_id });
+    const row = await dbQueryOne<{ game_id: string }>(
+      `update public.bookings
+          set status = 'EXPIRED', hold_expires_at = now()
+        where razorpay_order_id = $1 and status = 'HOLD'
+       returning game_id`,
+      [orderId]
+    );
+    if (row?.game_id) {
+      await pool.query(`select public.fn_reap_and_count_occupied($1)`, [row.game_id]);
     }
   }
 
   if (body.event === "refund.processed" && body.payload?.refund?.entity?.id) {
-    await db
-      .from("refunds")
-      .update({ status: "PROCESSED", processed_at: new Date().toISOString() })
-      .eq("razorpay_refund_id", body.payload.refund.entity.id);
+    await pool.query(
+      `update public.refunds set status = 'PROCESSED', processed_at = now() where razorpay_refund_id = $1`,
+      [body.payload.refund.entity.id]
+    );
   }
 
   return NextResponse.json({ ok: true, requestId, processed: body.event });

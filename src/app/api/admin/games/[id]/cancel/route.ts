@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { dbQuery, dbQueryOne, getDbPool } from "@/lib/db";
 import { isRazorpayConfigured } from "@/lib/env";
+import { getSessionUser } from "@/lib/server/auth";
 import { AppError, withApiHandler } from "@/lib/server/errors";
 import { issueRazorpayRefund } from "@/lib/server/razorpay";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { getSupabaseServer } from "@/lib/supabase/server";
 import { enqueueWhatsAppNotification } from "@/lib/whatsapp/outbox";
 
 const RainCancelSchema = z.object({
@@ -17,80 +17,75 @@ export const POST = withApiHandler("admin.games.cancel", async (req, { requestId
   const gameId = params?.id?.trim();
   if (!gameId) throw new AppError("ERR_VALIDATION", "Game ID required.", 400);
 
-  const ssr = getSupabaseServer();
-  const authRes = ssr ? await ssr.auth.getUser() : { data: { user: null } };
-  const user = authRes.data.user;
+  const user = await getSessionUser();
   if (!user) throw new AppError("ERR_UNAUTHORIZED", "Ops admin login required.", 401);
-
-  const db = getSupabaseAdmin();
-  const { data: profile } = await db.from("profiles").select("role").eq("id", user.id).maybeSingle();
-  if (profile?.role !== "ops_admin") {
-    throw new AppError("ERR_FORBIDDEN", "Ops admin role required.", 403);
-  }
+  if (user.role !== "ops_admin") throw new AppError("ERR_FORBIDDEN", "Ops admin role required.", 403);
 
   const raw = await req.json().catch(() => null);
   const input = RainCancelSchema.parse(raw);
 
-  const { data: game } = await db.from("games").select("id, title").eq("id", gameId).maybeSingle();
+  const pool = getDbPool();
+  const game = await dbQueryOne<{ id: string; title: string }>(
+    `select id, title from public.games where id = $1`,
+    [gameId]
+  );
   if (!game) throw new AppError("ERR_NOT_FOUND", "Match not found.", 404);
 
-  await db
-    .from("games")
-    .update({ status: input.reason, weather_note: input.message, updated_at: new Date().toISOString() })
-    .eq("id", gameId);
+  await pool.query(
+    `update public.games set status = $2::game_status, weather_note = $3, updated_at = now() where id = $1`,
+    [gameId, input.reason, input.message]
+  );
 
   if (input.flipSiteBanner && input.reason === "CANCELLED_RAIN") {
-    await db
-      .from("platform_settings")
-      .upsert({
-        key: "pitch_weather_status",
-        value: { state: "rain_watch", label: "Rain Watch Active", alertBanner: input.message },
-        updated_at: new Date().toISOString(),
-      });
+    await pool.query(
+      `insert into public.platform_settings (key, value, updated_at)
+       values ('pitch_weather_status', $1::jsonb, now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+      [JSON.stringify({ state: "rain_watch", label: "Rain Watch Active", alertBanner: input.message })]
+    );
   }
 
-  const { data: activeBookings } = await db
-    .from("bookings")
-    .select("id, ticket_code, contact_phone_e164, user_id, pay_method, total_inr, wallet_used_inr, razorpay_payment_id, status")
-    .eq("game_id", gameId)
-    .in("status", ["CONFIRMED", "RESERVED_TURF"]);
+  const activeBookings = await dbQuery<{
+    id: string;
+    ticket_code: string;
+    contact_phone_e164: string;
+    user_id: string | null;
+    pay_method: string;
+    total_inr: number;
+    wallet_used_inr: number;
+    razorpay_payment_id: string | null;
+  }>(
+    `select id, ticket_code, contact_phone_e164, user_id, pay_method, total_inr, wallet_used_inr, razorpay_payment_id
+       from public.bookings
+      where game_id = $1 and status in ('CONFIRMED', 'RESERVED_TURF')`,
+    [gameId]
+  );
 
   let refundedCount = 0;
-  for (const b of activeBookings ?? []) {
-    await db
-      .from("bookings")
-      .update({
-        status: b.total_inr > 0 && b.pay_method !== "turf" ? "REFUND_PENDING" : "CANCELLED",
-        cancelled_at: new Date().toISOString(),
-        cancel_reason: input.message,
-      })
-      .eq("id", b.id);
+  for (const b of activeBookings) {
+    await pool.query(
+      `update public.bookings
+          set status = $2::booking_status, cancelled_at = now(), cancel_reason = $3
+        where id = $1`,
+      [b.id, b.total_inr > 0 && b.pay_method !== "turf" ? "REFUND_PENDING" : "CANCELLED", input.message]
+    );
 
     if (b.wallet_used_inr > 0 && b.user_id) {
-      await db.from("wallet_transactions").insert({
-        user_id: b.user_id,
-        amount_inr: b.wallet_used_inr,
-        reason: "CANCEL_CREDIT",
-        reference_type: "booking",
-        reference_id: b.id,
-        note: `Rainout wallet restore (${b.ticket_code})`,
-      });
+      await pool.query(
+        `insert into public.wallet_transactions (user_id, amount_inr, reason, reference_type, reference_id, note)
+         values ($1, $2, 'CANCEL_CREDIT', 'booking', $3, $4)`,
+        [b.user_id, b.wallet_used_inr, b.id, `Rainout wallet restore (${b.ticket_code})`]
+      );
     }
 
     if (b.total_inr > 0 && b.razorpay_payment_id && isRazorpayConfigured()) {
-      const { data: refundRow } = await db
-        .from("refunds")
-        .insert({
-          booking_id: b.id,
-          razorpay_payment_id: b.razorpay_payment_id,
-          amount_inr: b.total_inr,
-          reason: "RAIN_CANCEL",
-          status: "QUEUED",
-        })
-        .select("id")
-        .single();
-
-      if (refundRow) {
+      const refRow = await dbQueryOne<{ id: string }>(
+        `insert into public.refunds (booking_id, razorpay_payment_id, amount_inr, reason, status)
+         values ($1, $2, $3, 'RAIN_CANCEL', 'QUEUED')
+         returning id`,
+        [b.id, b.razorpay_payment_id, b.total_inr]
+      );
+      if (refRow) {
         try {
           const rzp = await issueRazorpayRefund({
             paymentId: b.razorpay_payment_id,
@@ -98,16 +93,16 @@ export const POST = withApiHandler("admin.games.cancel", async (req, { requestId
             reason: "RAIN_CANCEL",
             bookingId: b.id,
           });
-          await db
-            .from("refunds")
-            .update({ status: "PROCESSED", razorpay_refund_id: rzp.id, processed_at: new Date().toISOString() })
-            .eq("id", refundRow.id);
+          await pool.query(
+            `update public.refunds set status = 'PROCESSED', razorpay_refund_id = $2, processed_at = now() where id = $1`,
+            [refRow.id, rzp.id]
+          );
           refundedCount++;
         } catch (err) {
-          await db
-            .from("refunds")
-            .update({ status: "FAILED", attempts: 1, last_error: err instanceof Error ? err.message : "Refund fail" })
-            .eq("id", refundRow.id);
+          await pool.query(
+            `update public.refunds set status = 'FAILED', attempts = 1, last_error = $2 where id = $1`,
+            [refRow.id, err instanceof Error ? err.message : "Refund fail"]
+          );
         }
       }
     }
@@ -124,19 +119,16 @@ export const POST = withApiHandler("admin.games.cancel", async (req, { requestId
     });
   }
 
-  await db.from("audit_logs").insert({
-    actor_id: user.id,
-    actor_role: "ops_admin",
-    action: input.reason,
-    target_type: "game",
-    target_id: gameId,
-    metadata: { affectedBookings: (activeBookings ?? []).length, refundedCount },
-  });
+  await pool.query(
+    `insert into public.audit_logs (actor_id, actor_role, action, target_type, target_id, metadata)
+     values ($1, 'ops_admin', $2, 'game', $3, $4::jsonb)`,
+    [user.id, input.reason, gameId, JSON.stringify({ affectedBookings: activeBookings.length, refundedCount })]
+  );
 
   return NextResponse.json({
     ok: true,
     requestId,
-    affectedBookings: (activeBookings ?? []).length,
+    affectedBookings: activeBookings.length,
     refundedCount,
   });
 });

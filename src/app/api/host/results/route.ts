@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { dbQueryOne, withDbTransaction } from "@/lib/db";
+import { getSessionUser } from "@/lib/server/auth";
 import { AppError, withApiHandler } from "@/lib/server/errors";
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { getSupabaseServer } from "@/lib/supabase/server";
 
 const MatchResultsSchema = z.object({
   gameId: z.string().uuid(),
@@ -21,69 +21,55 @@ const MatchResultsSchema = z.object({
 });
 
 export const POST = withApiHandler("host.results", async (req, { requestId }) => {
-  const ssr = getSupabaseServer();
-  const authRes = ssr ? await ssr.auth.getUser() : { data: { user: null } };
-  const user = authRes.data.user;
-  if (!user) {
-    throw new AppError("ERR_UNAUTHORIZED", "Host sign-in required.", 401);
-  }
+  const user = await getSessionUser();
+  if (!user) throw new AppError("ERR_UNAUTHORIZED", "Host sign-in required.", 401);
 
   const raw = await req.json().catch(() => null);
   const input = MatchResultsSchema.parse(raw);
-  const db = getSupabaseAdmin();
 
-  const [{ data: profile }, { data: game }] = await Promise.all([
-    db.from("profiles").select("role").eq("id", user.id).maybeSingle(),
-    db.from("games").select("id, host_id, status").eq("id", input.gameId).maybeSingle(),
-  ]);
+  const game = await dbQueryOne<{ id: string; host_id: string | null }>(
+    `select id, host_id from public.games where id = $1`,
+    [input.gameId]
+  );
+  if (!game) throw new AppError("ERR_NOT_FOUND", "Match not found.", 404);
 
-  if (!game) {
-    throw new AppError("ERR_NOT_FOUND", "Match not found.", 404);
-  }
-  const isAdmin = profile?.role === "ops_admin";
-  const isAssignedHost = profile?.role === "host" && game.host_id === user.id;
-  if (!isAdmin && !isAssignedHost) {
+  const isAssignedHost = user.role === "host" && game.host_id === user.id;
+  if (user.role !== "ops_admin" && !isAssignedHost) {
     throw new AppError("ERR_FORBIDDEN", "Only the assigned match host or ops admin can submit results.", 403);
   }
 
-  if (input.playerStats.length > 0) {
-    await db.from("match_player_stats").insert(
-      input.playerStats.map((s) => ({
-        game_id: input.gameId,
-        player_id: s.playerId,
-        goals: s.goals,
-        clean_sheet: s.cleanSheet,
-        rating: s.rating ?? null,
-        is_mvp: s.isMvp,
-      }))
-    );
-  }
+  await withDbTransaction(async (client) => {
+    for (const s of input.playerStats) {
+      await client.query(
+        `insert into public.match_player_stats (game_id, player_id, goals, clean_sheet, rating, is_mvp)
+         values ($1, $2, $3, $4, $5, $6)`,
+        [input.gameId, s.playerId, s.goals, s.cleanSheet, s.rating ?? null, s.isMvp]
+      );
+    }
 
-  if (input.markNoShowBookingIds.length > 0) {
-    const { data: noShowBookings } = await db
-      .from("bookings")
-      .update({ status: "NO_SHOW" })
-      .in("id", input.markNoShowBookingIds)
-      .eq("game_id", input.gameId)
-      .in("status", ["CONFIRMED", "RESERVED_TURF"])
-      .select("user_id");
-
-    for (const row of noShowBookings ?? []) {
-      if (row.user_id) {
-        const { data: prof } = await db
-          .from("profiles")
-          .select("no_show_strikes")
-          .eq("id", row.user_id)
-          .maybeSingle();
-        await db
-          .from("profiles")
-          .update({ no_show_strikes: (prof?.no_show_strikes ?? 0) + 1 })
-          .eq("id", row.user_id);
+    if (input.markNoShowBookingIds.length > 0) {
+      const noShows = await client.query<{ user_id: string | null }>(
+        `update public.bookings
+            set status = 'NO_SHOW'
+          where id = any($1::uuid[])
+            and game_id = $2
+            and status in ('CONFIRMED', 'RESERVED_TURF')
+         returning user_id`,
+        [input.markNoShowBookingIds, input.gameId]
+      );
+      for (const row of noShows.rows) {
+        if (row.user_id) {
+          await client.query(`update public.profiles set no_show_strikes = no_show_strikes + 1 where id = $1`, [
+            row.user_id,
+          ]);
+        }
       }
     }
-  }
 
-  await db.from("games").update({ status: "COMPLETED", updated_at: new Date().toISOString() }).eq("id", input.gameId);
+    await client.query(`update public.games set status = 'COMPLETED', updated_at = now() where id = $1`, [
+      input.gameId,
+    ]);
+  });
 
   return NextResponse.json({ ok: true, requestId, completedGameId: input.gameId });
 });

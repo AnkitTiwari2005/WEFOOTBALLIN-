@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -17,8 +18,11 @@ import {
   Banknote,
   ArrowRight,
   Loader2,
+  Navigation,
+  Wallet,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { openRazorpayCheckoutModal } from "@/lib/client/razorpay";
 import type { MatchPass, Position } from "@/lib/data";
 import { ease } from "@/lib/tokens";
 
@@ -54,7 +58,6 @@ function TacticalPitch({
         </div>
       </div>
 
-      {/* Interactive 2D Pitch */}
       <div className="relative aspect-[2/1] w-full bg-[#0c160f] p-2.5">
         <svg viewBox="0 0 320 180" className="h-full w-full" aria-hidden>
           <rect x="6" y="6" width="308" height="168" rx="4" fill="none" stroke="#1f2d23" strokeWidth="1.5" />
@@ -65,8 +68,7 @@ function TacticalPitch({
           <rect x="270" y="42" width="44" height="96" fill="none" stroke="#1f2d23" strokeWidth="1.5" />
         </svg>
 
-        {/* Existing Roster Dots */}
-        {roster.slice(0, 12).map((player, idx) => {
+        {roster.slice(0, 14).map((player, idx) => {
           const isVolt = player.team === "Volt";
           const col = idx % 3;
           const row = Math.floor(idx / 3);
@@ -86,7 +88,6 @@ function TacticalPitch({
           );
         })}
 
-        {/* User's Selected Slot */}
         <motion.div
           animate={{ left: `${slotPos.coords.x}%`, top: `${slotPos.coords.y}%` }}
           transition={{ type: "spring", stiffness: 280, damping: 24 }}
@@ -102,7 +103,6 @@ function TacticalPitch({
         </motion.div>
       </div>
 
-      {/* Position Selector */}
       <div className="grid grid-cols-4 gap-1.5 border-t border-line bg-turf/60 p-2">
         {POSITIONS.map((p) => (
           <button
@@ -110,9 +110,7 @@ function TacticalPitch({
             type="button"
             onClick={() => onSelectPos(p.id)}
             className={`rounded-xl py-2 text-center transition-all ${
-              selectedPos === p.id
-                ? "bg-volt font-bold text-pitch"
-                : "bg-pitch/60 text-mute hover:text-chalk"
+              selectedPos === p.id ? "bg-volt font-bold text-pitch" : "bg-pitch/60 text-mute hover:text-chalk"
             }`}
           >
             <span className="block font-mono text-xs">{p.id}</span>
@@ -125,25 +123,47 @@ function TacticalPitch({
 }
 
 export function RegistrationDrawer() {
-  const { selectedGame, isBookingOpen, closeBooking, bookMatch, unlockedPromo, openPasses, notify } = useApp();
+  const {
+    backendMode,
+    selectedGame,
+    isBookingOpen,
+    closeBooking,
+    bookMatchDemo,
+    addServerPass,
+    refreshBootstrap,
+    unlockedPromo,
+    openPasses,
+    openAuth,
+    user,
+    walletBalanceInr,
+    notify,
+  } = useApp();
+
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [position, setPosition] = useState<Position>("MID");
   const [spots, setSpots] = useState(1);
   const [promo, setPromo] = useState("");
+  const [useWallet, setUseWallet] = useState(false);
   const [payMethod, setPayMethod] = useState<"upi" | "card" | "turf">("upi");
   const [submitting, setSubmitting] = useState(false);
+  const [statusNote, setStatusNote] = useState("");
   const [confirmedPass, setConfirmedPass] = useState<MatchPass | null>(null);
   const [error, setError] = useState("");
+  const [attemptKey, setAttemptKey] = useState(() => crypto.randomUUID());
 
   useEffect(() => {
     if (isBookingOpen) {
       setConfirmedPass(null);
       setSpots(1);
       setError("");
+      setStatusNote("");
+      setAttemptKey(crypto.randomUUID());
       if (unlockedPromo) setPromo("TOPBINS50");
+      if (user?.fullName && !name) setName(user.fullName);
+      if (user?.phoneE164 && !phone) setPhone(user.phoneE164);
     }
-  }, [isBookingOpen, selectedGame?.id, unlockedPromo]);
+  }, [isBookingOpen, selectedGame?.id, unlockedPromo, user]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -160,42 +180,198 @@ export function RegistrationDrawer() {
   const maxBookable = Math.min(3, Math.max(1, spotsLeft));
   const promoValid = promo.trim().toUpperCase() === "TOPBINS50";
   const subtotal = selectedGame.price * spots;
-  const discount = promoValid ? 50 : 0;
-  const total = Math.max(0, subtotal - discount);
+  const discount = promoValid ? Math.min(50, subtotal) : 0;
+  const afterPromo = Math.max(0, subtotal - discount);
+  const walletApplied = useWallet && walletBalanceInr > 0 ? Math.min(walletBalanceInr, afterPromo) : 0;
+  const total = Math.max(0, afterPromo - walletApplied);
+  const mapsUrl =
+    selectedGame.lat != null && selectedGame.lng != null
+      ? `https://maps.google.com/?q=${selectedGame.lat},${selectedGame.lng}`
+      : `https://maps.google.com/?q=${encodeURIComponent(selectedGame.venue)}`;
 
-  const handleConfirm = (e: React.FormEvent) => {
+  const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
       setError("Enter your name for the matchday roster.");
       return;
     }
-    if (phone.trim().length < 8) {
-      setError("Enter a valid phone / WhatsApp number for turf pin.");
+    if (phone.trim().length < 10) {
+      setError("Enter a valid 10-digit WhatsApp number for turf pin & pass.");
       return;
     }
     setError("");
-    setSubmitting(true);
 
-    setTimeout(() => {
-      setSubmitting(false);
+    if (backendMode !== "postgres") {
+      setSubmitting(true);
+      setTimeout(() => {
+        setSubmitting(false);
+        if (isFull) {
+          notify("Added to Priority Waitlist", `We'll WhatsApp ${phone} if a spot opens at ${selectedGame.venue}.`);
+          closeBooking();
+          return;
+        }
+        const created = bookMatchDemo({
+          gameId: selectedGame.id,
+          playerName: name.trim(),
+          phone: phone.trim(),
+          position,
+          spots,
+          promoCode: promo,
+        });
+        if (created) setConfirmedPass(created);
+      }, 650);
+      return;
+    }
+
+    // Live PostgreSQL + Razorpay flow
+    setSubmitting(true);
+    try {
       if (isFull) {
-        notify("Added to Priority Waitlist", `We'll WhatsApp ${phone} immediately if a spot opens at ${selectedGame.venue}.`);
+        setStatusNote("Locking waitlist priority...");
+        const wlRes = await fetch("/api/waitlist", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            gameId: selectedGame.id,
+            playerName: name.trim(),
+            phone: phone.trim(),
+            preferredPos: position,
+            spotsRequested: 1,
+          }),
+        });
+        const wlData = (await wlRes.json()) as { ok?: boolean; error?: { message?: string } };
+        if (!wlRes.ok || !wlData.ok) {
+          setError(wlData.error?.message ?? "Could not join waitlist.");
+          return;
+        }
+        notify("Priority Waitlist Joined", "We'll send a 20-min claim link via WhatsApp if a spot opens.");
         closeBooking();
         return;
       }
-      const created = bookMatch({
+
+      if (payMethod === "turf" && !user) {
+        setError("Verify your WhatsApp OTP first to reserve Pay at Turf.");
+        openAuth();
+        return;
+      }
+
+      setStatusNote("Reserving spot hold...");
+      const holdRes = await fetch("/api/bookings/hold", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          idempotencyKey: attemptKey,
+          gameId: selectedGame.id,
+          contactName: name.trim(),
+          contactPhone: phone.trim(),
+          primaryPos: position,
+          spots,
+          payMethod,
+          promoCode: promo.trim() || undefined,
+          useWallet,
+          slots: Array.from({ length: spots }, (_, idx) => ({
+            name: idx === 0 ? name.trim() : `${name.trim().split(" ")[0]} +${idx}`,
+            position,
+          })),
+        }),
+      });
+
+      const holdJson = (await holdRes.json()) as {
+        ok?: boolean;
+        booking?: {
+          bookingId: string;
+          ticketCode: string;
+          status: string;
+          totalInr: number;
+          razorpayOrderId?: string;
+          razorpayKeyId?: string;
+        };
+        error?: { message?: string };
+      };
+
+      if (!holdRes.ok || !holdJson.ok || !holdJson.booking) {
+        setError(holdJson.error?.message ?? "Could not reserve spot.");
+        if (holdRes.status === 401) openAuth();
+        return;
+      }
+
+      const b = holdJson.booking;
+
+      if (b.status === "HOLD" && b.totalInr > 0) {
+        if (!b.razorpayOrderId || !b.razorpayKeyId) {
+          setError("Payment gateway key missing. Contact operations.");
+          return;
+        }
+        setStatusNote("Complete payment in Razorpay window...");
+        const rzpSuccess = await openRazorpayCheckoutModal({
+          keyId: b.razorpayKeyId,
+          orderId: b.razorpayOrderId,
+          amountInr: b.totalInr,
+          ticketCode: b.ticketCode,
+          matchTitle: selectedGame.title,
+          contactName: name.trim(),
+          contactPhone: phone.trim(),
+        });
+
+        setStatusNote("Verifying payment & locking squad...");
+        const verifyRes = await fetch("/api/bookings/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            razorpayOrderId: rzpSuccess.razorpay_order_id,
+            razorpayPaymentId: rzpSuccess.razorpay_payment_id,
+            razorpaySignature: rzpSuccess.razorpay_signature,
+          }),
+        });
+        const verifyJson = (await verifyRes.json()) as { ok?: boolean; error?: { message?: string } };
+        if (!verifyRes.ok || !verifyJson.ok) {
+          setError(verifyJson.error?.message ?? "Payment verification failed.");
+          return;
+        }
+      }
+
+      const pass: MatchPass = {
+        id: b.bookingId,
         gameId: selectedGame.id,
+        gameTitle: selectedGame.title,
+        venue: selectedGame.venue,
+        dateLabel: selectedGame.dateLabel,
+        timeLabel: selectedGame.timeLabel,
+        format: selectedGame.format,
         playerName: name.trim(),
         phone: phone.trim(),
         position,
         spots,
-        promoCode: promo,
-      });
-      if (created) setConfirmedPass(created);
-    }, 850);
+        totalPaid: b.totalInr,
+        status: b.status === "RESERVED_TURF" ? "RESERVED_TURF" : "CONFIRMED",
+        payMethod,
+        promoApplied: promoValid ? "TOPBINS50" : undefined,
+        createdAt: new Date().toISOString(),
+        ticketCode: b.ticketCode,
+      };
+
+      addServerPass(pass);
+      setConfirmedPass(pass);
+      setAttemptKey(crypto.randomUUID());
+      notify("Match Pass Confirmed", `${spots} spot${spots > 1 ? "s" : ""} locked at ${selectedGame.venue}`);
+      void refreshBootstrap();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Booking interrupted. Retry safely.");
+    } finally {
+      setSubmitting(false);
+      setStatusNote("");
+    }
   };
 
   const downloadICS = (pass: MatchPass) => {
+    if (backendMode === "postgres") {
+      window.location.href = `/api/passes/${encodeURIComponent(pass.ticketCode)}/ics`;
+      notify("Downloading Calendar Invite", `${pass.ticketCode}.ics`);
+      return;
+    }
+    const start = selectedGame.startsAtIso ? new Date(selectedGame.startsAtIso) : new Date(Date.now() + 3 * 3600_000);
+    const end = new Date(start.getTime() + selectedGame.durationMins * 60_000);
+    const fmt = (d: Date) => d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
     const ics = [
       "BEGIN:VCALENDAR",
       "VERSION:2.0",
@@ -204,9 +380,8 @@ export function RegistrationDrawer() {
       `UID:${pass.ticketCode}@wefootballin.in`,
       `SUMMARY:WEFOOTBALLIN' - ${pass.gameTitle} (${pass.format})`,
       `LOCATION:${pass.venue}`,
-      `DESCRIPTION:Ticket ${pass.ticketCode} | Position: ${pass.position} | Spots: ${pass.spots}`,
-      "DTSTART:20261128T150000Z",
-      "DTEND:20261128T163000Z",
+      `DTSTART:${fmt(start)}`,
+      `DTEND:${fmt(end)}`,
       "END:VEVENT",
       "END:VCALENDAR",
     ].join("\r\n");
@@ -217,7 +392,7 @@ export function RegistrationDrawer() {
     a.download = `${pass.ticketCode}.ics`;
     a.click();
     URL.revokeObjectURL(url);
-    notify("Calendar Event Downloaded", `${pass.ticketCode}.ics saved to your device.`);
+    notify("Calendar Event Downloaded", `${pass.ticketCode}.ics saved.`);
   };
 
   return (
@@ -243,7 +418,6 @@ export function RegistrationDrawer() {
             transition={{ duration: 0.45, ease: ease.expo }}
             className="relative z-10 flex h-full w-full max-w-xl flex-col overflow-hidden border-l border-line bg-pitch shadow-2xl"
           >
-            {/* Fixed Drawer Header */}
             <div className="shrink-0 flex items-center justify-between border-b border-line bg-pitch/95 px-6 py-4 backdrop-blur-xl">
               <div>
                 <span className="font-mono text-[10px] uppercase tracking-[0.2em] text-volt">
@@ -264,7 +438,6 @@ export function RegistrationDrawer() {
             </div>
 
             {confirmedPass ? (
-              /* Confirmation Digital Match Pass Ticket */
               <div data-lenis-prevent className="flex min-h-0 flex-1 flex-col justify-between overflow-y-auto overscroll-contain p-6">
                 <div className="space-y-6">
                   <div className="flex items-center gap-3 rounded-2xl border border-volt/35 bg-volt/10 p-4">
@@ -279,7 +452,6 @@ export function RegistrationDrawer() {
                     </div>
                   </div>
 
-                  {/* Stadium Boarding Pass Card */}
                   <div className="overflow-hidden rounded-3xl border border-chalk/20 bg-turf shadow-2xl">
                     <div className="border-b border-dashed border-line p-6">
                       <div className="flex items-center justify-between">
@@ -310,7 +482,6 @@ export function RegistrationDrawer() {
                       </div>
                     </div>
 
-                    {/* Ticket QR Footer */}
                     <div className="flex items-center justify-between gap-4 bg-pitch/70 p-6">
                       <div>
                         <span className="font-mono text-[10px] uppercase tracking-widest text-mute">
@@ -320,20 +491,19 @@ export function RegistrationDrawer() {
                           {confirmedPass.ticketCode}
                         </p>
                         <p className="mt-1 font-mono text-xs text-mute">
-                          Paid: ₹{confirmedPass.totalPaid}
-                          {confirmedPass.promoApplied && ` (${confirmedPass.promoApplied})`}
+                          {confirmedPass.status === "RESERVED_TURF"
+                            ? `Pay ₹${confirmedPass.totalPaid} at turf`
+                            : `Paid: ₹${confirmedPass.totalPaid}`}
                         </p>
                       </div>
 
-                      {/* Stylized Vector QR Matrix */}
-                      <div className="rounded-xl bg-chalk p-2">
-                        <svg width="64" height="64" viewBox="0 0 32 32" aria-label="QR Code">
-                          <rect width="32" height="32" fill="#F2EEE3" />
-                          <path
-                            d="M2 2h10v10H2zM4 4v6h6V4zM6 6h2v2H6zM20 2h10v10H20zM22 4v6h6V4zM24 6h2v2h-2zM2 20h10v10H2zM4 22v6h6v-6zM6 24h2v2H6zM14 4h4v2h-4zM14 8h2v4h-2zM14 14h6v4h-6zM22 14h4v2h-4zM18 20h6v2h-6zM26 18h4v6h-4zM14 24h4v6h-4zM20 26h8v4h-8z"
-                            fill="#080b09"
-                          />
-                        </svg>
+                      <div className="rounded-xl bg-[#F2EEE3] p-1.5">
+                        <img
+                          src={`/api/passes/${encodeURIComponent(confirmedPass.ticketCode)}/qr`}
+                          alt={`Pass QR ${confirmedPass.ticketCode}`}
+                          width={72}
+                          height={72}
+                        />
                       </div>
                     </div>
                   </div>
@@ -349,10 +519,11 @@ export function RegistrationDrawer() {
                     <button
                       type="button"
                       onClick={() => {
+                        const url = `${window.location.origin}/passes/${confirmedPass.ticketCode}`;
                         navigator.clipboard?.writeText(
-                          `Join me at ${confirmedPass.gameTitle} (${confirmedPass.venue}, ${confirmedPass.dateLabel} ${confirmedPass.timeLabel}) — Pass ${confirmedPass.ticketCode}`
+                          `Join me at ${confirmedPass.gameTitle} (${confirmedPass.venue}, ${confirmedPass.dateLabel} ${confirmedPass.timeLabel}) — Pass ${confirmedPass.ticketCode} · ${url}`
                         );
-                        notify("Invite Copied", "Send it to your WhatsApp group to fill the remaining slots.");
+                        notify("Invite Copied", "Send it to your WhatsApp group to fill remaining spots.");
                       }}
                       className="flex items-center justify-center gap-2 rounded-full border border-line bg-turf py-3 text-xs font-semibold text-chalk hover:border-volt hover:text-volt"
                     >
@@ -379,178 +550,189 @@ export function RegistrationDrawer() {
                 </div>
               </div>
             ) : (
-              /* Booking Form & Tactical Squad Picker */
               <form onSubmit={handleConfirm} className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <div data-lenis-prevent className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain p-6">
-                {/* Match Metadata Strip */}
-                <div className="rounded-2xl border border-line bg-turf/70 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-mute">
-                    <span className="flex items-center gap-1.5 text-chalk">
-                      <MapPin className="h-3.5 w-3.5 text-volt" /> {selectedGame.venue}
-                    </span>
-                    <span className="flex items-center gap-1.5 font-mono text-volt">
-                      <Clock className="h-3.5 w-3.5" /> {selectedGame.dateLabel} · {selectedGame.timeLabel}
-                    </span>
-                  </div>
-                  <p className="mt-2 text-xs leading-relaxed text-mute">{selectedGame.vibeNote}</p>
-                  <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-line pt-3 text-[11px] text-mute">
-                    <span className="flex items-center gap-1 text-chalk">
-                      <ShieldCheck className="h-3.5 w-3.5 text-volt" /> Host: {selectedGame.hostName}
-                    </span>
-                    <span>•</span>
-                    <span>{selectedGame.surface}</span>
-                    <span>•</span>
-                    <span className="font-mono text-volt">
-                      {isFull ? "FULL" : `${spotsLeft} spots left`}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Live Tactical Pitch & Position Selector */}
-                <TacticalPitch
-                  roster={selectedGame.roster}
-                  selectedPos={position}
-                  onSelectPos={setPosition}
-                />
-
-                {/* Player Form */}
-                <div className="space-y-4">
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div>
-                      <label htmlFor="wf-name" className="mb-1.5 block font-mono text-[11px] uppercase tracking-wider text-mute">
-                        Your Name *
-                      </label>
-                      <input
-                        id="wf-name"
-                        type="text"
-                        required
-                        value={name}
-                        onChange={(e) => setName(e.target.value)}
-                        placeholder="e.g. Aarav Sharma"
-                        className="h-11 w-full rounded-xl border border-line bg-turf px-3.5 text-sm text-chalk placeholder:text-mute/60 focus:border-volt focus:outline-none"
-                      />
+                  <div className="rounded-2xl border border-line bg-turf/70 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-mute">
+                      <a
+                        href={mapsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center gap-1.5 text-chalk hover:text-volt"
+                      >
+                        <MapPin className="h-3.5 w-3.5 text-volt" /> {selectedGame.venue}
+                        <Navigation className="h-3 w-3 text-volt" />
+                      </a>
+                      <span className="flex items-center gap-1.5 font-mono text-volt">
+                        <Clock className="h-3.5 w-3.5" /> {selectedGame.dateLabel} · {selectedGame.timeLabel}
+                      </span>
                     </div>
-                    <div>
-                      <label htmlFor="wf-phone" className="mb-1.5 block font-mono text-[11px] uppercase tracking-wider text-mute">
-                        WhatsApp Number *
-                      </label>
-                      <input
-                        id="wf-phone"
-                        type="tel"
-                        required
-                        value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
-                        placeholder="+91 98XXX XXXXX"
-                        className="h-11 w-full rounded-xl border border-line bg-turf px-3.5 text-sm text-chalk placeholder:text-mute/60 focus:border-volt focus:outline-none"
-                      />
+                    <p className="mt-2 text-xs leading-relaxed text-mute">{selectedGame.vibeNote}</p>
+                    <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-line pt-3 text-[11px] text-mute">
+                      <span className="flex items-center gap-1 text-chalk">
+                        <ShieldCheck className="h-3.5 w-3.5 text-volt" /> Host: {selectedGame.hostName}
+                      </span>
+                      <span>•</span>
+                      <span>{selectedGame.surface}</span>
+                      <span>•</span>
+                      <span className="font-mono text-volt">
+                        {isFull ? "FULL" : `${spotsLeft} spots left`}
+                      </span>
                     </div>
                   </div>
 
-                  {/* Spots & Promo */}
-                  {!isFull && (
+                  <TacticalPitch roster={selectedGame.roster} selectedPos={position} onSelectPos={setPosition} />
+
+                  <div className="space-y-4">
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                       <div>
-                        <span className="mb-1.5 block font-mono text-[11px] uppercase tracking-wider text-mute">
-                          <Users className="mr-1 inline h-3 w-3 text-volt" /> Spots to Book
-                        </span>
-                        <div className="flex h-11 items-center justify-between rounded-xl border border-line bg-turf px-2">
-                          {[1, 2, 3].map((n) => {
-                            const disabled = n > maxBookable;
-                            return (
-                              <button
-                                key={n}
-                                type="button"
-                                disabled={disabled}
-                                onClick={() => setSpots(n)}
-                                className={`flex-1 rounded-lg py-1.5 font-mono text-xs font-bold transition-colors ${
-                                  spots === n
-                                    ? "bg-volt text-pitch"
-                                    : disabled
-                                    ? "cursor-not-allowed text-mute/30"
-                                    : "text-mute hover:text-chalk"
-                                }`}
-                              >
-                                {n} {n === 1 ? "Solo" : `+${n - 1}`}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div>
-                        <label htmlFor="wf-promo" className="mb-1.5 flex items-center justify-between font-mono text-[11px] uppercase tracking-wider text-mute">
-                          <span>Promo Code</span>
-                          {unlockedPromo && (
-                            <span className="text-volt">TOPBINS50 Ready!</span>
-                          )}
+                        <label htmlFor="wf-name" className="mb-1.5 block font-mono text-[11px] uppercase tracking-wider text-mute">
+                          Your Name *
                         </label>
-                        <div className="relative">
-                          <input
-                            id="wf-promo"
-                            type="text"
-                            value={promo}
-                            onChange={(e) => setPromo(e.target.value)}
-                            placeholder="TOPBINS50"
-                            className="h-11 w-full rounded-xl border border-line bg-turf pl-3.5 pr-16 font-mono text-xs uppercase text-chalk placeholder:text-mute/50 focus:border-volt focus:outline-none"
-                          />
-                          {promoValid && (
-                            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded bg-volt/15 px-2 py-0.5 font-mono text-[10px] font-bold text-volt">
-                              -₹50
-                            </span>
-                          )}
+                        <input
+                          id="wf-name"
+                          type="text"
+                          required
+                          value={name}
+                          onChange={(e) => setName(e.target.value)}
+                          placeholder="e.g. Aarav Sharma"
+                          className="h-11 w-full rounded-xl border border-line bg-turf px-3.5 text-sm text-chalk placeholder:text-mute/60 focus:border-volt focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="wf-phone" className="mb-1.5 block font-mono text-[11px] uppercase tracking-wider text-mute">
+                          WhatsApp Number *
+                        </label>
+                        <input
+                          id="wf-phone"
+                          type="tel"
+                          required
+                          value={phone}
+                          onChange={(e) => setPhone(e.target.value)}
+                          placeholder="+91 98XXX XXXXX"
+                          className="h-11 w-full rounded-xl border border-line bg-turf px-3.5 text-sm text-chalk placeholder:text-mute/60 focus:border-volt focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    {!isFull && (
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <div>
+                          <span className="mb-1.5 block font-mono text-[11px] uppercase tracking-wider text-mute">
+                            <Users className="mr-1 inline h-3 w-3 text-volt" /> Spots to Book
+                          </span>
+                          <div className="flex h-11 items-center justify-between rounded-xl border border-line bg-turf px-2">
+                            {[1, 2, 3].map((n) => {
+                              const disabled = n > maxBookable;
+                              return (
+                                <button
+                                  key={n}
+                                  type="button"
+                                  disabled={disabled}
+                                  onClick={() => setSpots(n)}
+                                  className={`flex-1 rounded-lg py-1.5 font-mono text-xs font-bold transition-colors ${
+                                    spots === n
+                                      ? "bg-volt text-pitch"
+                                      : disabled
+                                      ? "cursor-not-allowed text-mute/30"
+                                      : "text-mute hover:text-chalk"
+                                  }`}
+                                >
+                                  {n} {n === 1 ? "Solo" : `+${n - 1}`}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="wf-promo" className="mb-1.5 flex items-center justify-between font-mono text-[11px] uppercase tracking-wider text-mute">
+                            <span>Promo Code</span>
+                            {unlockedPromo && <span className="text-volt">TOPBINS50 Ready!</span>}
+                          </label>
+                          <div className="relative">
+                            <input
+                              id="wf-promo"
+                              type="text"
+                              value={promo}
+                              onChange={(e) => setPromo(e.target.value)}
+                              placeholder="TOPBINS50"
+                              className="h-11 w-full rounded-xl border border-line bg-turf pl-3.5 pr-16 font-mono text-xs uppercase text-chalk placeholder:text-mute/50 focus:border-volt focus:outline-none"
+                            />
+                            {promoValid && (
+                              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded bg-volt/15 px-2 py-0.5 font-mono text-[10px] font-bold text-volt">
+                                -₹50
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  {!unlockedPromo && !isFull && (
-                    <p className="flex items-center gap-1.5 rounded-xl border border-line/70 bg-turf/40 px-3 py-2 text-[11px] text-mute">
-                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-volt" />
-                      Pro tip: Score 4 goals in the Penalty Shootout section to unlock <strong className="text-chalk">TOPBINS50</strong> for ₹50 off!
-                    </p>
-                  )}
+                    {walletBalanceInr > 0 && !isFull && (
+                      <button
+                        type="button"
+                        onClick={() => setUseWallet((v) => !v)}
+                        className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs ${
+                          useWallet ? "border-volt bg-volt/10 text-chalk" : "border-line bg-turf text-mute"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <Wallet className="h-4 w-4 text-volt" /> Apply Match Wallet Balance (₹{walletBalanceInr})
+                        </span>
+                        <span className="font-mono font-bold text-volt">
+                          {useWallet ? `-₹${walletApplied}` : "TAP TO APPLY"}
+                        </span>
+                      </button>
+                    )}
 
-                  {/* Payment Options */}
-                  {!isFull && (
-                    <div>
-                      <span className="mb-1.5 block font-mono text-[11px] uppercase tracking-wider text-mute">
-                        Checkout Method
-                      </span>
-                      <div className="grid grid-cols-3 gap-2">
-                        {[
-                          { id: "upi" as const, label: "UPI Instant", icon: Smartphone },
-                          { id: "card" as const, label: "Card / Net", icon: CreditCard },
-                          { id: "turf" as const, label: "Pay at Turf", icon: Banknote },
-                        ].map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => setPayMethod(m.id)}
-                            className={`flex flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-xs transition-all ${
-                              payMethod === m.id
-                                ? "border-volt bg-volt/10 font-semibold text-volt"
-                                : "border-line bg-turf text-mute hover:text-chalk"
-                            }`}
-                          >
-                            <m.icon className="h-4 w-4" />
-                            <span>{m.label}</span>
-                          </button>
-                        ))}
+                    {!unlockedPromo && !isFull && (
+                      <p className="flex items-center gap-1.5 rounded-xl border border-line/70 bg-turf/40 px-3 py-2 text-[11px] text-mute">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-volt" />
+                        Pro tip: Score 4 goals in the Penalty Shootout section to unlock <strong className="text-chalk">TOPBINS50</strong> for ₹50 off!
+                      </p>
+                    )}
+
+                    {!isFull && (
+                      <div>
+                        <span className="mb-1.5 block font-mono text-[11px] uppercase tracking-wider text-mute">
+                          Checkout Method
+                        </span>
+                        <div className="grid grid-cols-3 gap-2">
+                          {[
+                            { id: "upi" as const, label: "UPI Instant", icon: Smartphone },
+                            { id: "card" as const, label: "Card / Net", icon: CreditCard },
+                            { id: "turf" as const, label: "Pay at Turf", icon: Banknote },
+                          ].map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => setPayMethod(m.id)}
+                              className={`flex flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-xs transition-all ${
+                                payMethod === m.id
+                                  ? "border-volt bg-volt/10 font-semibold text-volt"
+                                  : "border-line bg-turf text-mute hover:text-chalk"
+                              }`}
+                            >
+                              <m.icon className="h-4 w-4" />
+                              <span>{m.label}</span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
+
+                  {error && <p className="rounded-xl border border-flare/40 bg-flare/10 px-3 py-2 text-xs font-medium text-flare">{error}</p>}
                 </div>
 
-                {error && <p className="text-xs font-medium text-flare">{error}</p>}
-                </div>
-
-                {/* Sticky Checkout CTA Footer */}
                 <div className="shrink-0 border-t border-line bg-pitch/95 px-6 py-4 backdrop-blur-xl">
                   {!isFull && (
                     <div className="mb-3 flex items-center justify-between text-sm">
                       <span className="text-mute">
                         {spots} × ₹{selectedGame.price}
                         {discount > 0 ? " − ₹50 promo" : ""}
+                        {walletApplied > 0 ? ` − ₹${walletApplied} wallet` : ""}
                       </span>
                       <span className="font-mono text-2xl font-bold text-chalk">₹{total}</span>
                     </div>
@@ -560,15 +742,13 @@ export function RegistrationDrawer() {
                     type="submit"
                     disabled={submitting}
                     className={`flex min-h-12 w-full items-center justify-center gap-2 rounded-full font-bold transition-all active:scale-[0.98] ${
-                      isFull
-                        ? "bg-flare text-pitch hover:opacity-90"
-                        : "bg-volt text-pitch hover:bg-chalk"
+                      isFull ? "bg-flare text-pitch hover:opacity-90" : "bg-volt text-pitch hover:bg-chalk"
                     }`}
                   >
                     {submitting ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin" />
-                        <span>Securing your slot...</span>
+                        <span>{statusNote || "Securing your slot..."}</span>
                       </>
                     ) : isFull ? (
                       <>
@@ -582,6 +762,10 @@ export function RegistrationDrawer() {
                       </>
                     )}
                   </button>
+                  <p className="mt-2 text-center text-[10px] text-mute">
+                    By booking, you agree to the <Link href="/terms" className="underline hover:text-volt">Pitch Terms</Link> &amp;{" "}
+                    <Link href="/refund-policy" className="underline hover:text-volt">6h Refund Policy</Link>.
+                  </p>
                 </div>
               </form>
             )}

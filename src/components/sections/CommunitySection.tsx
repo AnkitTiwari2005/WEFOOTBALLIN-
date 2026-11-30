@@ -2,17 +2,18 @@
 
 import { useMemo, useState } from "react";
 import { Quote, Award, Shield, Star } from "lucide-react";
-import { COMMUNITY_VOICES, LEADERBOARD } from "@/lib/data";
+import { useApp } from "@/components/AppProvider";
 import { SpotlightCard } from "@/components/ui/SpotlightCard";
 
 type Metric = "goals" | "cleanSheets" | "appearances";
 
 export function CommunitySection() {
+  const { leaderboard, communityVoices, platformSettings } = useApp();
   const [metric, setMetric] = useState<Metric>("goals");
 
   const sorted = useMemo(() => {
-    return [...LEADERBOARD].sort((a, b) => b[metric] - a[metric]);
-  }, [metric]);
+    return [...leaderboard].sort((a, b) => b[metric] - a[metric]);
+  }, [leaderboard, metric]);
 
   return (
     <section
@@ -109,7 +110,7 @@ export function CommunitySection() {
           {/* Community Voices & Code of the Pitch */}
           <div className="flex flex-col gap-5 lg:col-span-6">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-1">
-              {COMMUNITY_VOICES.map((voice) => (
+              {communityVoices.map((voice) => (
                 <SpotlightCard key={voice.author} className="p-5">
                   <Quote className="h-5 w-5 text-volt opacity-80" />
                   <p className="mt-2.5 text-sm leading-relaxed text-chalk">
@@ -131,7 +132,7 @@ export function CommunitySection() {
                   The Pitch Code: Play hard. Pass early. Respect every player.
                 </span>
               </div>
-              <span className="font-mono text-xs text-volt">4.9/5 AVG MATCH RATING</span>
+              <span className="font-mono text-xs text-volt">{platformSettings.totals.avgRating}/5 AVG MATCH RATING</span>
             </div>
           </div>
         </div>

@@ -8,23 +8,62 @@ import { useApp } from "@/components/AppProvider";
 import { ease } from "@/lib/tokens";
 
 export function TournamentsSection() {
-  const { notify } = useApp();
+  const { tournaments, backendMode, notify } = useApp();
+  const list = tournaments.length > 0 ? tournaments : TOURNAMENTS;
   const [activeIdx, setActiveIdx] = useState(0);
   const [squadModalOpen, setSquadModalOpen] = useState(false);
+  const [entryType, setEntryType] = useState<"SQUAD" | "FREE_AGENT">("SQUAD");
   const [teamName, setTeamName] = useState("");
   const [captainPhone, setCaptainPhone] = useState("");
-  const active = TOURNAMENTS[activeIdx];
+  const [gstin, setGstin] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const active = list[activeIdx] ?? list[0];
 
-  const submitTeam = (e: React.FormEvent) => {
+  const submitTeam = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!teamName.trim() || !captainPhone.trim()) return;
-    notify(
-      `Squad Inquiry Sent: ${teamName}`,
-      `League commissioner will WhatsApp ${captainPhone} for ${active.name}.`
-    );
-    setTeamName("");
-    setCaptainPhone("");
-    setSquadModalOpen(false);
+    if (!teamName.trim() || !captainPhone.trim() || submitting) return;
+
+    if (backendMode !== "postgres") {
+      notify(
+        `Squad Inquiry Sent: ${teamName}`,
+        `League commissioner will WhatsApp ${captainPhone} for ${active.name}.`
+      );
+      setTeamName("");
+      setCaptainPhone("");
+      setSquadModalOpen(false);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/tournaments/${encodeURIComponent(active.id)}/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          entryType: active.allowSoloDraft ? entryType : "SQUAD",
+          teamName,
+          captainPhone,
+          gstin: gstin.trim() || undefined,
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+      if (!res.ok || !data.ok) {
+        notify("Registration Error", data.error?.message ?? "Please check phone or GSTIN format.", "flare");
+        return;
+      }
+      notify(
+        `Registered for ${active.name}`,
+        `Commissioner sent WhatsApp details to ${captainPhone}.`
+      );
+      setTeamName("");
+      setCaptainPhone("");
+      setGstin("");
+      setSquadModalOpen(false);
+    } catch {
+      notify("Network Error", "Could not submit entry. Retry in a moment.", "flare");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -51,7 +90,7 @@ export function TournamentsSection() {
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Left Selector Column */}
           <div className="flex flex-col gap-3 lg:col-span-5">
-            {TOURNAMENTS.map((item, idx) => {
+            {list.map((item, idx) => {
               const isSelected = idx === activeIdx;
               return (
                 <button
@@ -202,29 +241,57 @@ export function TournamentsSection() {
                 {/* Action / Quick Squad Inquiry */}
                 <div className="mt-6 border-t border-line pt-6">
                   {squadModalOpen ? (
-                    <form onSubmit={submitTeam} className="flex flex-col gap-3 sm:flex-row sm:items-center">
-                      <input
-                        type="text"
-                        required
-                        value={teamName}
-                        onChange={(e) => setTeamName(e.target.value)}
-                        placeholder="Squad / Company Name"
-                        className="h-11 flex-1 rounded-full border border-line bg-pitch px-4 text-sm text-chalk focus:border-volt focus:outline-none"
-                      />
-                      <input
-                        type="tel"
-                        required
-                        value={captainPhone}
-                        onChange={(e) => setCaptainPhone(e.target.value)}
-                        placeholder="Captain WhatsApp"
-                        className="h-11 flex-1 rounded-full border border-line bg-pitch px-4 text-sm text-chalk focus:border-volt focus:outline-none"
-                      />
-                      <button
-                        type="submit"
-                        className="h-11 shrink-0 rounded-full bg-volt px-6 text-xs font-bold uppercase text-pitch hover:bg-chalk"
-                      >
-                        Send Entry
-                      </button>
+                    <form onSubmit={submitTeam} className="space-y-3">
+                      {active.allowSoloDraft && (
+                        <div className="inline-flex rounded-full border border-line bg-pitch p-1 text-xs">
+                          {(["SQUAD", "FREE_AGENT"] as const).map((t) => (
+                            <button
+                              key={t}
+                              type="button"
+                              onClick={() => setEntryType(t)}
+                              className={`rounded-full px-3.5 py-1 font-mono font-semibold ${
+                                entryType === t ? "bg-volt text-pitch" : "text-mute"
+                              }`}
+                            >
+                              {t === "SQUAD" ? "Full Squad" : "Free Agent"}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                        <input
+                          type="text"
+                          required
+                          value={teamName}
+                          onChange={(e) => setTeamName(e.target.value)}
+                          placeholder={entryType === "FREE_AGENT" ? "Your Name" : "Squad / Company Name"}
+                          className="h-11 flex-1 rounded-full border border-line bg-pitch px-4 text-sm text-chalk focus:border-volt focus:outline-none"
+                        />
+                        <input
+                          type="tel"
+                          required
+                          value={captainPhone}
+                          onChange={(e) => setCaptainPhone(e.target.value)}
+                          placeholder="Captain WhatsApp"
+                          className="h-11 flex-1 rounded-full border border-line bg-pitch px-4 text-sm text-chalk focus:border-volt focus:outline-none"
+                        />
+                        {active.gstInvoiceAvailable && (
+                          <input
+                            type="text"
+                            value={gstin}
+                            onChange={(e) => setGstin(e.target.value.toUpperCase())}
+                            placeholder="GSTIN (Optional)"
+                            className="h-11 sm:w-40 rounded-full border border-line bg-pitch px-4 font-mono text-xs text-chalk focus:border-volt focus:outline-none"
+                          />
+                        )}
+                        <button
+                          type="submit"
+                          disabled={submitting}
+                          className="h-11 shrink-0 rounded-full bg-volt px-6 text-xs font-bold uppercase text-pitch hover:bg-chalk disabled:opacity-60"
+                        >
+                          {submitting ? "Saving..." : "Send Entry"}
+                        </button>
+                      </div>
                     </form>
                   ) : (
                     <div className="flex flex-wrap items-center justify-between gap-4">
