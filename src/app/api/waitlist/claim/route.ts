@@ -56,9 +56,15 @@ export const POST = withApiHandler("waitlist.claim", async (req, { requestId }) 
     ]);
   }
 
+  const claimedQrHmac = signQrPayload(hold.ticketCode, waiter.game_id);
   return NextResponse.json({
     ok: true,
     requestId,
-    booking: { ...hold, razorpayOrderId, razorpayKeyId: getEnv().NEXT_PUBLIC_RAZORPAY_KEY_ID || undefined },
+    booking: {
+      ...hold,
+      qrPayload: `${getEnv().NEXT_PUBLIC_APP_URL}/verify?code=${encodeURIComponent(hold.ticketCode)}&g=${encodeURIComponent(waiter.game_id)}&s=${encodeURIComponent(claimedQrHmac)}`,
+      razorpayOrderId,
+      razorpayKeyId: getEnv().NEXT_PUBLIC_RAZORPAY_KEY_ID || undefined,
+    },
   });
 });

@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { X, Ticket, MapPin, Calendar, Trash2, ArrowRight, QrCode, CalendarPlus, ShieldCheck } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { PassQrCode } from "@/components/ui/PassQrCode";
 import { ease } from "@/lib/tokens";
 
 export function PassesDrawer() {
@@ -129,11 +130,12 @@ export function PassesDrawer() {
                         {isQrOpen && (
                           <div className="mt-3 flex flex-col items-center rounded-xl bg-pitch p-3">
                             <div className="rounded-lg bg-[#F2EEE3] p-1.5">
-                              <img
-                                src={`/api/passes/${encodeURIComponent(pass.ticketCode)}/qr`}
-                                alt={`QR for ${pass.ticketCode}`}
-                                width={120}
-                                height={120}
+                              <PassQrCode
+                                value={
+                                  pass.qrPayload ||
+                                  `${typeof window !== "undefined" ? window.location.origin : ""}/passes/${encodeURIComponent(pass.ticketCode)}`
+                                }
+                                size={132}
                               />
                             </div>
                             <a

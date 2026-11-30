@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { withDbTransaction } from "@/lib/db";
 import { createUserSession, hashOtpCode, safeEqualHex, setSessionCookie } from "@/lib/server/auth";
+import { verifyPenaltySession } from "@/lib/server/crypto";
 import { AppError, withApiHandler } from "@/lib/server/errors";
 import { enforceRateLimit, getClientIp } from "@/lib/server/ratelimit";
 import { IndianPhoneSchema } from "@/lib/validators/common";
@@ -11,6 +12,8 @@ const VerifyOtpSchema = z.object({
   code: z.string().trim().regex(/^\d{6}$/, "Enter the 6-digit code."),
   fullName: z.string().trim().min(2).max(60).optional(),
   bestPenaltyStreak: z.number().int().min(0).max(50).optional(),
+  penaltySessionToken: z.string().optional(),
+  penaltyGoals: z.number().int().min(0).max(5).optional(),
 });
 
 export const POST = withApiHandler("auth.otp.verify", async (req, { requestId }) => {
@@ -56,9 +59,11 @@ export const POST = withApiHandler("auth.otp.verify", async (req, { requestId })
       phone_verified: boolean;
       role: "player" | "host" | "ops_admin";
       best_penalty_streak: number;
-    }>(`select id, full_name, phone_e164, phone_verified, role, best_penalty_streak from public.profiles where phone_e164 = $1 for update`, [
-      input.phone,
-    ]);
+    }>(
+      `select id, full_name, phone_e164, phone_verified, role, best_penalty_streak
+         from public.profiles where phone_e164 = $1 for update`,
+      [input.phone]
+    );
 
     let profile = existing.rows[0];
     if (!profile) {
@@ -90,7 +95,21 @@ export const POST = withApiHandler("auth.otp.verify", async (req, { requestId })
       profile.best_penalty_streak = nextStreak;
     }
 
-    // Auto-claim any earlier guest UPI bookings made under this phone number!
+    // Link pre-login Penalty Shootout TOPBINS50 reward cleanly to verified user profile!
+    if (input.penaltySessionToken) {
+      const check = verifyPenaltySession(input.penaltySessionToken, Date.now(), 1000, 24 * 60 * 60 * 1000);
+      if (check.valid && check.nonce) {
+        await client.query(
+          `insert into public.penalty_unlocks (user_id, phone_e164, session_nonce, round_goals, streak, promo_code)
+           values ($1, $2, $3, $4, $5, 'TOPBINS50')
+           on conflict (session_nonce) do update
+             set user_id = coalesce(public.penalty_unlocks.user_id, excluded.user_id),
+                 phone_e164 = coalesce(public.penalty_unlocks.phone_e164, excluded.phone_e164)`,
+          [profile.id, input.phone, check.nonce, input.penaltyGoals ?? 4, input.bestPenaltyStreak ?? 3]
+        );
+      }
+    }
+
     await client.query(
       `update public.bookings set user_id = $1 where contact_phone_e164 = $2 and user_id is null`,
       [profile.id, input.phone]

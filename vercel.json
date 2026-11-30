@@ -1,5 +1,21 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "regions": ["bom1"],
-  "fluid": true
+  "fluid": true,
+  "functions": {
+    "src/app/api/schedules/reconcile/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "reconcile-holds": {
+      "schedule": "*/15 * * * *",
+      "timezone": "Asia/Kolkata",
+      "function": "api/schedules/reconcile"
+    }
+  }
 }

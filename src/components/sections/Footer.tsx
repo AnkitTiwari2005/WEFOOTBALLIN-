@@ -5,7 +5,7 @@ import { ArrowUpRight, MapPin } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 
 export function Footer() {
-  const { openPasses, setCmdOpen, platformSettings } = useApp();
+  const { openPasses, setCmdOpen, platformSettings, user } = useApp();
 
   return (
     <footer className="relative overflow-hidden border-t border-line bg-pitch px-[clamp(1.25rem,4vw,4rem)] pt-16 pb-8">
@@ -94,6 +94,12 @@ export function Footer() {
               <Link href="/privacy" className="hover:text-volt">Privacy</Link>
               <Link href="/refund-policy" className="hover:text-volt">Refunds</Link>
               <Link href="/contact" className="hover:text-volt">Contact</Link>
+              {(user?.role === "host" || user?.role === "ops_admin") && (
+                <Link href="/host" className="text-volt hover:underline">Host Desk</Link>
+              )}
+              {user?.role === "ops_admin" && (
+                <Link href="/admin" className="text-volt hover:underline">Ops Admin</Link>
+              )}
             </div>
             <span>SEASON 04 · FLOODLIT PICKUP &amp; LEAGUES</span>
           </div>

@@ -333,6 +333,14 @@ export function PenaltyGame() {
             unlockPromo();
             if (!unlockedRemote.current && penaltySessionToken.current) {
               unlockedRemote.current = true;
+              try {
+                localStorage.setItem(
+                  "wf_penalty_session",
+                  JSON.stringify({ token: penaltySessionToken.current, goals: roundGoals })
+                );
+              } catch {
+                // ignore
+              }
               void fetch("/api/penalty/claim", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -353,6 +361,14 @@ export function PenaltyGame() {
             unlockPromo();
             if (!unlockedRemote.current && penaltySessionToken.current) {
               unlockedRemote.current = true;
+              try {
+                localStorage.setItem(
+                  "wf_penalty_session",
+                  JSON.stringify({ token: penaltySessionToken.current, goals: Math.min(5, next) })
+                );
+              } catch {
+                // ignore
+              }
               void fetch("/api/penalty/claim", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },

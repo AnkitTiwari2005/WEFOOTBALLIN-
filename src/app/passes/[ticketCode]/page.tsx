@@ -1,7 +1,9 @@
 import Link from "next/link";
 import { ArrowLeft, CalendarPlus, Clock, MapPin, Navigation, ShieldCheck, Users } from "lucide-react";
+import { PassQrCode } from "@/components/ui/PassQrCode";
 import { dbQuery, dbQueryOne } from "@/lib/db";
-import { isDatabaseConfigured } from "@/lib/env";
+import { getEnv, isDatabaseConfigured } from "@/lib/env";
+import { signQrPayload } from "@/lib/server/crypto";
 import { formatIstMatchLabels } from "@/lib/server/pricing";
 
 export const dynamic = "force-dynamic";
@@ -25,7 +27,9 @@ export default async function PassDetailPage({ params }: { params: { ticketCode:
 
   const booking = await dbQueryOne<{
     id: string;
+    game_id: string;
     ticket_code: string;
+    qr_hmac: string;
     contact_name: string;
     spots: number;
     primary_pos: string;
@@ -41,7 +45,7 @@ export default async function PassDetailPage({ params }: { params: { ticketCode:
     lat: number;
     lng: number;
   }>(
-    `select b.id, b.ticket_code, b.contact_name, b.spots, b.primary_pos, b.status,
+    `select b.id, b.game_id, b.ticket_code, b.qr_hmac, b.contact_name, b.spots, b.primary_pos, b.status,
             b.total_inr, b.pay_method, g.title, g.format, g.starts_at, g.duration_mins,
             g.host_display_name, v.name as venue_name, v.lat, v.lng
        from public.bookings b
@@ -72,6 +76,8 @@ export default async function PassDetailPage({ params }: { params: { ticketCode:
 
   const labels = formatIstMatchLabels(new Date(booking.starts_at).toISOString());
   const mapsUrl = `https://maps.google.com/?q=${booking.lat},${booking.lng}`;
+  const sig = booking.qr_hmac || signQrPayload(booking.ticket_code, booking.game_id);
+  const qrValue = `${getEnv().NEXT_PUBLIC_APP_URL}/verify?code=${encodeURIComponent(booking.ticket_code)}&g=${encodeURIComponent(booking.game_id)}&s=${encodeURIComponent(sig)}`;
 
   return (
     <main className="mx-auto max-w-lg px-5 py-24 text-chalk">
@@ -116,12 +122,7 @@ export default async function PassDetailPage({ params }: { params: { ticketCode:
 
         <div className="flex flex-col items-center gap-4 bg-pitch/70 p-6 text-center">
           <div className="rounded-2xl bg-[#F2EEE3] p-3">
-            <img
-              src={`/api/passes/${encodeURIComponent(booking.ticket_code)}/qr`}
-              alt={`QR Code for ${booking.ticket_code}`}
-              width={180}
-              height={180}
-            />
+            <PassQrCode value={qrValue} size={180} />
           </div>
           <div>
             <p className="font-mono text-xl font-bold tracking-wider text-volt">{booking.ticket_code}</p>

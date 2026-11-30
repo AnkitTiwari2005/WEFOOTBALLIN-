@@ -53,6 +53,14 @@ export default async function VerifyQrPage({
             <span className="mt-4 inline-block rounded-full bg-pitch px-4 py-1.5 font-mono text-xs font-bold text-volt">
               STATUS: {ticketStatus}
             </span>
+            <div className="mt-5">
+              <Link
+                href={`/host?code=${encodeURIComponent(code)}&g=${encodeURIComponent(gameId)}&s=${encodeURIComponent(sig)}`}
+                className="inline-flex items-center justify-center rounded-full bg-volt px-5 py-2.5 font-mono text-xs font-bold uppercase text-pitch hover:bg-chalk"
+              >
+                Open in Host Gate Desk
+              </Link>
+            </div>
           </>
         ) : (
           <>

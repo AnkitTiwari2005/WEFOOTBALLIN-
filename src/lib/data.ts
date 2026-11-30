@@ -58,6 +58,7 @@ export interface MatchPass {
   totalPaid: number;
   status?: string;
   payMethod?: string;
+  qrPayload?: string;
   promoApplied?: string;
   createdAt: string;
   ticketCode: string;

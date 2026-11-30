@@ -133,6 +133,7 @@ export const POST = withApiHandler("bookings.hold", async (req, { requestId }) =
     requestId,
     booking: {
       ...holdRow,
+      qrPayload: `${getEnv().NEXT_PUBLIC_APP_URL}/verify?code=${encodeURIComponent(holdRow.ticketCode)}&g=${encodeURIComponent(input.gameId)}&s=${encodeURIComponent(qrHmac)}`,
       razorpayOrderId,
       razorpayKeyId: getEnv().NEXT_PUBLIC_RAZORPAY_KEY_ID || undefined,
     },

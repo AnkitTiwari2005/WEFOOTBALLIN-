@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { dbQuery, dbQueryOne } from "@/lib/db";
-import { isDatabaseConfigured } from "@/lib/env";
+import { getEnv, isDatabaseConfigured } from "@/lib/env";
 import { getSessionUser } from "@/lib/server/auth";
 import { withApiHandler } from "@/lib/server/errors";
 import { formatIstMatchLabels } from "@/lib/server/pricing";
@@ -205,6 +205,7 @@ export const GET = withApiHandler("bootstrap", async (_req, { requestId }) => {
         id: string;
         game_id: string;
         ticket_code: string;
+        qr_hmac: string;
         contact_name: string;
         contact_phone_e164: string;
         primary_pos: string;
@@ -218,7 +219,7 @@ export const GET = withApiHandler("bootstrap", async (_req, { requestId }) => {
         format: string;
         starts_at: string;
       }>(
-        `select b.id, b.game_id, b.ticket_code, b.contact_name, b.contact_phone_e164,
+        `select b.id, b.game_id, b.ticket_code, b.qr_hmac, b.contact_name, b.contact_phone_e164,
                 b.primary_pos, b.spots, b.total_inr, b.status, b.pay_method, b.created_at,
                 g.title as game_title, g.format, g.starts_at, v.name as venue_name
            from public.bookings b
@@ -236,6 +237,7 @@ export const GET = withApiHandler("bootstrap", async (_req, { requestId }) => {
     ]);
 
     walletBalanceInr = walletRow?.balance_inr ?? 0;
+    const appUrl = getEnv().NEXT_PUBLIC_APP_URL;
     passes = passRows.map((p) => {
       const l = formatIstMatchLabels(new Date(p.starts_at).toISOString());
       return {
@@ -255,6 +257,7 @@ export const GET = withApiHandler("bootstrap", async (_req, { requestId }) => {
         payMethod: p.pay_method,
         createdAt: new Date(p.created_at).toISOString(),
         ticketCode: p.ticket_code,
+        qrPayload: `${appUrl}/verify?code=${encodeURIComponent(p.ticket_code)}&g=${encodeURIComponent(p.game_id)}&s=${encodeURIComponent(p.qr_hmac)}`,
       };
     });
   }

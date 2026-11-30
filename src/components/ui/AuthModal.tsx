@@ -57,6 +57,18 @@ export function AuthModal() {
     setLoading(true);
     try {
       const bestStreak = Number(localStorage.getItem("wf_penalty_best") || "0");
+      let penaltySessionToken: string | undefined;
+      let penaltyGoals: number | undefined;
+      try {
+        const rawPen = localStorage.getItem("wf_penalty_session");
+        if (rawPen) {
+          const parsed = JSON.parse(rawPen) as { token?: string; goals?: number };
+          penaltySessionToken = parsed.token;
+          penaltyGoals = parsed.goals;
+        }
+      } catch {
+        // ignore
+      }
       const res = await fetch("/api/auth/otp/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -65,6 +77,8 @@ export function AuthModal() {
           code,
           fullName: fullName.trim() || undefined,
           bestPenaltyStreak: Number.isFinite(bestStreak) ? bestStreak : 0,
+          penaltySessionToken,
+          penaltyGoals,
         }),
       });
       const data = (await res.json()) as { ok?: boolean; error?: { message?: string } };

@@ -22,6 +22,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
+import { PassQrCode } from "@/components/ui/PassQrCode";
 import { openRazorpayCheckoutModal } from "@/lib/client/razorpay";
 import type { MatchPass, Position } from "@/lib/data";
 import { ease } from "@/lib/tokens";
@@ -159,11 +160,15 @@ export function RegistrationDrawer() {
       setError("");
       setStatusNote("");
       setAttemptKey(crypto.randomUUID());
-      if (unlockedPromo) setPromo("TOPBINS50");
+      if (unlockedPromo && (user || backendMode === "demo")) {
+        setPromo("TOPBINS50");
+      } else if (!user && backendMode === "postgres" && promo.trim().toUpperCase() === "TOPBINS50") {
+        setPromo("");
+      }
       if (user?.fullName && !name) setName(user.fullName);
       if (user?.phoneE164 && !phone) setPhone(user.phoneE164);
     }
-  }, [isBookingOpen, selectedGame?.id, unlockedPromo, user]);
+  }, [isBookingOpen, selectedGame?.id, unlockedPromo, user, backendMode]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -179,8 +184,10 @@ export function RegistrationDrawer() {
   const isFull = spotsLeft === 0;
   const maxBookable = Math.min(3, Math.max(1, spotsLeft));
   const promoValid = promo.trim().toUpperCase() === "TOPBINS50";
+  const promoNeedsAuth = promoValid && !user && backendMode === "postgres";
+  const promoUsable = promoValid && !promoNeedsAuth;
   const subtotal = selectedGame.price * spots;
-  const discount = promoValid ? Math.min(50, subtotal) : 0;
+  const discount = promoUsable ? Math.min(50, subtotal) : 0;
   const afterPromo = Math.max(0, subtotal - discount);
   const walletApplied = useWallet && walletBalanceInr > 0 ? Math.min(walletBalanceInr, afterPromo) : 0;
   const total = Math.max(0, afterPromo - walletApplied);
@@ -197,6 +204,11 @@ export function RegistrationDrawer() {
     }
     if (phone.trim().length < 10) {
       setError("Enter a valid 10-digit WhatsApp number for turf pin & pass.");
+      return;
+    }
+    if (promoNeedsAuth) {
+      setError("Sign in with WhatsApp OTP to redeem TOPBINS50 (-₹50), or clear the promo code to checkout as guest.");
+      openAuth();
       return;
     }
     setError("");
@@ -267,7 +279,7 @@ export function RegistrationDrawer() {
           primaryPos: position,
           spots,
           payMethod,
-          promoCode: promo.trim() || undefined,
+          promoCode: promoUsable ? promo.trim() : promo.trim() && !promoValid ? promo.trim() : undefined,
           useWallet,
           slots: Array.from({ length: spots }, (_, idx) => ({
             name: idx === 0 ? name.trim() : `${name.trim().split(" ")[0]} +${idx}`,
@@ -283,6 +295,7 @@ export function RegistrationDrawer() {
           ticketCode: string;
           status: string;
           totalInr: number;
+          qrPayload?: string;
           razorpayOrderId?: string;
           razorpayKeyId?: string;
         };
@@ -345,9 +358,10 @@ export function RegistrationDrawer() {
         totalPaid: b.totalInr,
         status: b.status === "RESERVED_TURF" ? "RESERVED_TURF" : "CONFIRMED",
         payMethod,
-        promoApplied: promoValid ? "TOPBINS50" : undefined,
+        promoApplied: promoUsable ? "TOPBINS50" : undefined,
         createdAt: new Date().toISOString(),
         ticketCode: b.ticketCode,
+        qrPayload: b.qrPayload,
       };
 
       addServerPass(pass);
@@ -498,11 +512,12 @@ export function RegistrationDrawer() {
                       </div>
 
                       <div className="rounded-xl bg-[#F2EEE3] p-1.5">
-                        <img
-                          src={`/api/passes/${encodeURIComponent(confirmedPass.ticketCode)}/qr`}
-                          alt={`Pass QR ${confirmedPass.ticketCode}`}
-                          width={72}
-                          height={72}
+                        <PassQrCode
+                          value={
+                            confirmedPass.qrPayload ||
+                            `${typeof window !== "undefined" ? window.location.origin : ""}/passes/${encodeURIComponent(confirmedPass.ticketCode)}`
+                          }
+                          size={84}
                         />
                       </div>
                     </div>
@@ -648,7 +663,16 @@ export function RegistrationDrawer() {
                         <div>
                           <label htmlFor="wf-promo" className="mb-1.5 flex items-center justify-between font-mono text-[11px] uppercase tracking-wider text-mute">
                             <span>Promo Code</span>
-                            {unlockedPromo && <span className="text-volt">TOPBINS50 Ready!</span>}
+                            {unlockedPromo && user && <span className="text-volt">TOPBINS50 Ready!</span>}
+                            {unlockedPromo && !user && backendMode === "postgres" && (
+                              <button
+                                type="button"
+                                onClick={openAuth}
+                                className="text-volt underline underline-offset-2 hover:text-chalk"
+                              >
+                                Sign in to use -₹50
+                              </button>
+                            )}
                           </label>
                           <div className="relative">
                             <input
@@ -659,10 +683,19 @@ export function RegistrationDrawer() {
                               placeholder="TOPBINS50"
                               className="h-11 w-full rounded-xl border border-line bg-turf pl-3.5 pr-16 font-mono text-xs uppercase text-chalk placeholder:text-mute/50 focus:border-volt focus:outline-none"
                             />
-                            {promoValid && (
+                            {promoUsable && (
                               <span className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded bg-volt/15 px-2 py-0.5 font-mono text-[10px] font-bold text-volt">
                                 -₹50
                               </span>
+                            )}
+                            {promoNeedsAuth && (
+                              <button
+                                type="button"
+                                onClick={openAuth}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 rounded bg-flare/20 px-2 py-0.5 font-mono text-[10px] font-bold text-flare hover:bg-flare/30"
+                              >
+                                SIGN IN
+                              </button>
                             )}
                           </div>
                         </div>
